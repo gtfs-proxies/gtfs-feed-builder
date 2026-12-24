@@ -249,12 +249,14 @@ fn passes(line: &Line, stop: Xy) -> Vec<Pass> {
 
 /// Place stops along a line in travel order. `hints` are the source's own distances in
 /// metres; only the differences between them are used, to choose between passes of a loop.
-/// `against` tells whether a stop is only served in the opposite of a direction.
+/// `against` tells whether a stop is only served in the opposite of a direction. Passes in
+/// such a direction are avoided if another one is at most `detour` metres further away.
 pub fn place(
     line: &Line,
     stops: &[Xy],
     hints: &[Option<f64>],
     against: impl Fn(usize, Xy) -> bool,
+    detour: f64,
 ) -> Placement {
     // The cheapest way to reach each pass of the current stop, and where it came from.
     let mut table: Vec<Vec<(f64, usize)>> = Vec::with_capacity(stops.len());
@@ -265,11 +267,17 @@ pub fn place(
             (Some(before), Some(now)) => Some(now - before),
             _ => None,
         };
+        // How close the line comes to the stop in a direction in which it can be served.
+        let served = options
+            .iter()
+            .filter(|pass| !against(i, pass.heading))
+            .map(|pass| pass.gap)
+            .fold(f64::INFINITY, f64::min);
         let row = options
             .iter()
             .map(|pass| {
                 let mut own = ((pass.gap - nearest_gap) / 10.0).powi(2);
-                if against(i, pass.heading) {
+                if served <= pass.gap + detour && against(i, pass.heading) {
                     own += (AGAINST_M / 10.0).powi(2);
                 }
                 let Some(previous) = i.checked_sub(1) else {
@@ -355,7 +363,7 @@ mod tests {
             .iter()
             .map(|(x, y)| Plane::at(LAT).project(at(*x, *y)))
             .collect();
-        let placed = place(line, &xy, hints, |_, _| false).along;
+        let placed = place(line, &xy, hints, |_, _| false, 0.0).along;
         placed
             .iter()
             .map(|cm| (*cm as f64 / 100.0).round())
@@ -374,7 +382,7 @@ mod tests {
     fn a_stop_that_does_not_fit_the_travel_order_is_reported() {
         let l = line(&[(0.0, 0.0), (1000.0, 0.0)]);
         let xy = [(800.0, 3.0), (200.0, 3.0)].map(|(x, y)| Plane::at(LAT).project(at(x, y)));
-        let placed = place(&l, &xy, &[None; 2], |_, _| false);
+        let placed = place(&l, &xy, &[None; 2], |_, _| false, 0.0);
         assert!(placed.along[0] < placed.along[1]);
         assert!(
             (600.0..610.0).contains(&placed.worst_gap),
@@ -460,13 +468,25 @@ mod tests {
     }
 
     #[test]
+    fn the_direction_decides_between_passes_that_are_about_as_close() {
+        // Out and back, with the way back 8 m (or 30 m) further north.
+        for (width, expected) in [(8.0, 1608.0), (30.0, 400.0)] {
+            let l = line(&[(0.0, 0.0), (1000.0, 0.0), (1000.0, width), (0.0, width)]);
+            let stop = [Plane::at(LAT).project(at(400.0, 1.0))];
+            let eastbound = |_, heading: Xy| heading[0] > 0.0;
+            let placed = place(&l, &stop, &[None], eastbound, 10.0).along;
+            assert_eq!((placed[0] as f64 / 100.0).round(), expected);
+        }
+    }
+
+    #[test]
     fn positions_strictly_increase_and_stay_on_the_line() {
         let l = line(&[(0.0, 0.0), (100.0, 0.0)]);
         let xy: Vec<Xy> = [(100.0, 0.0), (100.0, 0.0), (99.0, 0.0), (100.0, 0.0)]
             .iter()
             .map(|(x, y)| Plane::at(LAT).project(at(*x, *y)))
             .collect();
-        let placed = place(&l, &xy, &[None; 4], |_, _| false).along;
+        let placed = place(&l, &xy, &[None; 4], |_, _| false, 0.0).along;
         assert!(placed.windows(2).all(|w| w[0] < w[1]), "{placed:?}");
         assert!(*placed.last().unwrap() <= l.length());
     }

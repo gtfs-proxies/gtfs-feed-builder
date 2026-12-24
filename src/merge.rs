@@ -17,7 +17,7 @@ use crate::Options;
 use crate::archive::Table;
 use crate::calendar::{self, Day, Days, WEEKDAYS};
 use crate::config::Config;
-use crate::osm::{self, Kind};
+use crate::osm::{self, Kind, Network};
 use crate::report::{OsmCounts, Report};
 use crate::shapes::{self, LatLon, Line, Plane, Xy};
 use crate::text::{clean, route_names};
@@ -35,6 +35,9 @@ const GENERATED: [&str; 7] = [
 ];
 /// Stops further than this from their trip's shape are counted in the report.
 const FAR_FROM_SHAPE_M: f64 = 100.0;
+/// On the road, the direction in which a stop is served decides between two passes of the line
+/// if one is at most this much further away than the other.
+const AS_CLOSE_M: f64 = 10.0;
 /// Stops whose positions in two sources are further apart than this are reported.
 const MOVED_STOP_M: f64 = 100.0;
 const TRIPS_PER_TASK: usize = 1024;
@@ -697,6 +700,7 @@ fn geometry(
             Ok(located.then_some((shared[*line], calls)))
         })
         .collect::<Result<_>>()?;
+    let mut moved = Moved::default();
     if let Some(path) = osm {
         let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
         for (trip, pattern) in trips.iter().zip(&patterns) {
@@ -707,7 +711,7 @@ fn geometry(
             line.names.insert(name);
             line.patterns.insert(pattern);
         }
-        follow_osm(path, &mut lines, &uses, stops, plane, tolerance, report)?;
+        moved = follow_osm(path, &mut lines, &uses, stops, plane, tolerance, report)?;
         let again = shapes::share(&lines, tolerance);
         for pattern in patterns.iter_mut().flatten() {
             pattern.0 = again[pattern.0];
@@ -730,7 +734,9 @@ fn geometry(
         .par_iter()
         .map(|(line, calls)| {
             let position = |stop: usize| stops.list[stop].position.map(|p| plane.project(p));
-            place(&lines[*line], calls, position, |_, _| false)
+            let network = moved.network(*line);
+            let against = |stop, heading| network.is_some_and(|n| n.is_against(stop, heading));
+            place(&lines[*line], calls, position, against, AS_CLOSE_M)
         })
         .collect();
     report.stop_patterns = placed.len();
@@ -772,6 +778,7 @@ fn place(
     calls: &[(usize, Option<i64>)],
     position: impl Fn(usize) -> Option<Xy>,
     against: impl Fn(usize, Xy) -> bool,
+    detour: f64,
 ) -> shapes::Placement {
     let xy: Vec<Xy> = calls
         .iter()
@@ -781,9 +788,8 @@ fn place(
         .iter()
         .map(|(_, hint)| hint.map(|h| h as f64))
         .collect();
-    shapes::place(line, &xy, &hints, |call, heading| {
-        against(calls[call].0, heading)
-    })
+    let against = |call: usize, heading| against(calls[call].0, heading);
+    shapes::place(line, &xy, &hints, against, detour)
 }
 
 /// The trips on a line.
@@ -792,6 +798,19 @@ struct Use<'a> {
     kinds: BTreeSet<Option<Kind>>,
     names: BTreeSet<&'a str>,
     patterns: BTreeSet<&'a Pattern>,
+}
+
+/// The lines that were moved, and the networks that they were moved onto.
+#[derive(Default)]
+struct Moved {
+    networks: HashMap<Kind, Network>,
+    kinds: HashMap<usize, Kind>,
+}
+
+impl Moved {
+    fn network(&self, line: usize) -> Option<&Network> {
+        self.networks.get(self.kinds.get(&line)?)
+    }
 }
 
 /// Move lines onto the roads or tracks of an OpenStreetMap extract. Lines used by several
@@ -804,7 +823,7 @@ fn follow_osm(
     plane: Plane,
     tolerance: f64,
     report: &mut Report,
-) -> Result<()> {
+) -> Result<Moved> {
     let wanted: Vec<(usize, Kind, &Use)> = uses
         .iter()
         .filter(|(_, line)| line.kinds.len() == 1)
@@ -813,7 +832,7 @@ fn follow_osm(
     if wanted.is_empty() {
         let warning = "no shapes of buses or trams that could be moved onto OpenStreetMap";
         report.warnings.push(warning.into());
-        return Ok(());
+        return Ok(Moved::default());
     }
     let shapes: Vec<&Line> = wanted.iter().map(|(line, ..)| &lines[*line]).collect();
     let mut places = vec![("", LatLon(0.0, 0.0)); stops.list.len()];
@@ -831,7 +850,7 @@ fn follow_osm(
             for (_, stops) in &line.patterns {
                 let position = |stop| Some(network.stop(stop));
                 let against = |stop, heading| network.is_against(stop, heading);
-                let placed = place(shape, stops, position, against);
+                let placed = place(shape, stops, position, against, f64::INFINITY);
                 calls.extend(stops.iter().map(|(stop, _)| *stop).zip(placed.along));
             }
             let calls: Vec<_> = calls.into_iter().collect();
@@ -840,12 +859,21 @@ fn follow_osm(
             (Line::new(&followed.points, plane, tolerance), followed)
         })
         .collect();
+    let mut kinds = HashMap::new();
     let mut metres: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
-    for ((index, kind, _), (line, followed)) in wanted.into_iter().zip(followed) {
+    for ((index, kind, _), (line, mut followed)) in wanted.into_iter().zip(followed) {
         let name = match kind {
             Kind::Road => "road",
             Kind::Tram => "tram",
         };
+        if let Some(line) = line {
+            lines[index] = line;
+            kinds.insert(index, kind);
+        } else {
+            // Nothing is left of it on the network, so the shape stays as it is.
+            followed.off_m += std::mem::take(&mut followed.on_m);
+            followed.missed_stops = followed.exact_stops;
+        }
         let (on, off) = (followed.on_m, followed.off_m);
         let counts: &mut OsmCounts = report.osm.entry(name).or_default();
         counts.shapes += 1;
@@ -854,16 +882,13 @@ fn follow_osm(
         counts.stops_missed += followed.missed_stops;
         let sums = metres.entry(name).or_default();
         *sums = (sums.0 + on + off, sums.1 + off);
-        if let Some(line) = line {
-            lines[index] = line;
-        }
     }
     for (name, (all, kept)) in metres {
         let counts = report.osm.entry(name).or_default();
         counts.kilometres = (all / 1000.0).round() as u64;
         counts.kilometres_kept = (kept / 1000.0).round() as u64;
     }
-    Ok(())
+    Ok(Moved { networks, kinds })
 }
 
 fn sequence_of(row: &StringRecord, column: usize) -> Result<u32> {

@@ -101,18 +101,12 @@ impl Kind {
             _ => None,
         }
     }
+}
 
-    /// The name of a line without what feeds and maps write differently: "T6" is tram "6".
-    fn line_name(self, name: &str) -> String {
-        let letters = name.chars().filter(|c| c.is_alphanumeric());
-        let name: String = letters.flat_map(char::to_uppercase).collect();
-        match name.strip_prefix('T') {
-            Some(number) if self == Self::Tram && number.starts_with(|c: char| c.is_numeric()) => {
-                number.into()
-            }
-            _ => name,
-        }
-    }
+/// The name of a line without what feeds and maps write differently: "830 n" is "830N".
+fn line_name(name: &str) -> String {
+    let letters = name.chars().filter(|c| c.is_alphanumeric());
+    letters.flat_map(char::to_uppercase).collect()
 }
 
 struct Way {
@@ -127,64 +121,99 @@ struct Way {
     backward: bool,
 }
 
-/// Read the tags of a way. Returns `None` if neither buses nor trams run there. Ways that are
-/// closed to traffic are only marked as minor: the shape shows that the vehicle does run there.
-fn read_way(id: i64, nodes: Vec<i64>, tags: &HashMap<&str, &str>) -> Option<Way> {
-    let tag = |key: &str| tags.get(key).copied().unwrap_or_default();
-    let first = |keys: &[&str]| keys.iter().map(|key| tag(key)).find(|v| !v.is_empty());
-    let mut buses_only = false;
-    let mut roundabout = false;
-    let (kind, minor, one_way) = if tag("railway") == "tram" {
-        let one_way = first(&["oneway:tram", "oneway"]).unwrap_or_default();
-        (Kind::Tram, tag("service") == "yard", one_way)
-    } else {
-        let busway = matches!(tag("highway"), "busway" | "bus_guideway");
-        let for_buses = busway
-            || ["bus", "psv"]
-                .iter()
-                .any(|key| matches!(tag(key), "yes" | "designated" | "official"));
-        let access = first(&["motor_vehicle", "vehicle", "access"]).unwrap_or_default();
-        let closed = matches!(access, "no" | "private");
-        let minor = match tag("highway") {
-            "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary" | "primary_link"
-            | "secondary" | "secondary_link" | "tertiary" | "tertiary_link" | "unclassified"
-            | "residential" | "living_street" | "road" | "busway" | "bus_guideway" => closed,
-            "service" => true,
-            "pedestrian" | "track" | "footway" | "cycleway" | "path" if for_buses => {
-                buses_only = true;
-                false
-            }
-            _ => return None,
-        };
-        buses_only |= busway || (for_buses && closed);
-        roundabout = matches!(tag("junction"), "roundabout" | "circular");
-        let implied = roundabout || tag("highway") == "motorway";
-        let against = tag("busway").starts_with("opposite")
-            || ["bus:lanes:backward", "psv:lanes:backward"]
-                .iter()
-                .any(|key| tag(key).contains("designated"))
-            || !matches!(tag("lanes:bus:backward"), "" | "0")
-            || !matches!(tag("lanes:psv:backward"), "" | "0");
-        let one_way = match first(&["oneway:bus", "oneway:psv"]) {
-            Some(value) => value,
-            None if against => "no",
-            None if implied && tag("oneway").is_empty() => "yes",
-            None => tag("oneway"),
-        };
-        (Kind::Road, minor && !for_buses, one_way)
-    };
-    if tag("area") == "yes" {
-        return None;
+impl Way {
+    /// `one_way` is the value of the `oneway` tag that counts.
+    fn new(kind: Kind, one_way: &str) -> Self {
+        Self {
+            id: 0,
+            nodes: Vec::new(),
+            kind,
+            minor: false,
+            buses_only: false,
+            roundabout: false,
+            forward: one_way != "-1",
+            backward: !matches!(one_way, "yes" | "true" | "1"),
+        }
     }
-    Some(Way {
+}
+
+/// Read the tags of a way: the road for buses and the track for trams, which can be the same
+/// way. Ways that are closed to traffic are only marked as minor: the shape shows that the
+/// vehicle does run there.
+fn read_way(id: i64, nodes: &[i64], tags: &HashMap<&str, &str>) -> Vec<Way> {
+    if tags.get("area") == Some(&"yes") {
+        return Vec::new();
+    }
+    let ways = [read_road(tags), read_track(tags)].into_iter().flatten();
+    ways.map(|way| Way {
         id,
-        nodes,
-        kind,
-        minor,
+        nodes: nodes.to_vec(),
+        ..way
+    })
+    .collect()
+}
+
+/// The first of these tags that a way has.
+fn first<'a>(tags: &HashMap<&str, &'a str>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| tags.get(key).copied())
+}
+
+fn read_track(tags: &HashMap<&str, &str>) -> Option<Way> {
+    let one_way = first(tags, &["oneway:tram", "oneway"]).unwrap_or_default();
+    (tags.get("railway") == Some(&"tram")).then(|| Way {
+        minor: tags.get("service") == Some(&"yard"),
+        ..Way::new(Kind::Tram, one_way)
+    })
+}
+
+fn read_road(tags: &HashMap<&str, &str>) -> Option<Way> {
+    let tag = |key: &str| tags.get(key).copied().unwrap_or_default();
+    let busway = matches!(tag("highway"), "busway" | "bus_guideway");
+    let for_buses = busway
+        || ["bus", "psv"]
+            .iter()
+            .any(|key| matches!(tag(key), "yes" | "designated" | "official"));
+    let access = first(tags, &["motor_vehicle", "vehicle", "access"]).unwrap_or_default();
+    let closed = matches!(access, "no" | "private");
+    let mut buses_only = busway || (for_buses && closed);
+    let minor = match tag("highway") {
+        "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary" | "primary_link"
+        | "secondary" | "secondary_link" | "tertiary" | "tertiary_link" | "unclassified"
+        | "residential" | "living_street" | "road" | "busway" | "bus_guideway" => closed,
+        "service" => true,
+        "pedestrian" | "track" | "footway" | "cycleway" | "path" if for_buses => {
+            buses_only = true;
+            false
+        }
+        _ => return None,
+    };
+    // Unlike roundabouts, other circular junctions can have traffic in both directions.
+    let implied = tag("junction") == "roundabout" || tag("highway") == "motorway";
+    let one_way = match tag("oneway") {
+        "" if implied => "yes",
+        value => value,
+    };
+    // Lanes for buses against the direction of the other traffic.
+    let against = if one_way == "-1" {
+        "forward"
+    } else {
+        "backward"
+    };
+    let both_ways = tag("busway").starts_with("opposite")
+        || ["bus", "psv"].iter().any(|who| {
+            tag(&format!("{who}:lanes:{against}")).contains("designated")
+                || !matches!(tag(&format!("lanes:{who}:{against}")), "" | "0")
+        });
+    let one_way = match first(tags, &["oneway:bus", "oneway:psv"]) {
+        Some(value) => value,
+        None if both_ways => "no",
+        None => one_way,
+    };
+    Some(Way {
+        minor: minor && !for_buses,
         buses_only,
-        roundabout,
-        forward: one_way != "-1",
-        backward: !matches!(one_way, "yes" | "true" | "1"),
+        roundabout: matches!(tag("junction"), "roundabout" | "circular"),
+        ..Way::new(Kind::Road, one_way)
     })
 }
 
@@ -225,7 +254,7 @@ fn read_marker(object: Object, outline: Vec<i64>, tags: &HashMap<&str, &str>) ->
 /// One direction or variant of a line.
 struct Route {
     kind: Kind,
-    /// See `Kind::line_name`.
+    /// See `line_name`.
     line: String,
     /// The ways, and the stops in travel order, with their roles.
     members: Vec<(Object, String)>,
@@ -237,6 +266,8 @@ struct Restriction {
     via: i64,
     to: i64,
     only: bool,
+    /// Whether this is about turning back.
+    u_turn: bool,
 }
 
 enum Relation {
@@ -258,7 +289,7 @@ fn read_relation(
             };
             Some(Relation::Route(Route {
                 kind,
-                line: kind.line_name(tag("ref")),
+                line: line_name(tag("ref")),
                 members: members.collect(),
             }))
         }
@@ -288,6 +319,7 @@ fn read_relation(
                 via: via?,
                 to: to?,
                 only,
+                u_turn: rule.ends_with("_u_turn"),
             }))
         }
         _ => None,
@@ -514,8 +546,10 @@ impl Network {
             via,
             to,
             only,
+            u_turn,
         } in restrictions
         {
+            let same_way = from == to;
             let (Some(from), Some(via), Some(to)) =
                 (ways.get(from), vertices.get(via), ways.get(to))
             else {
@@ -526,7 +560,11 @@ impl Network {
                     continue;
                 }
                 for next in &self.next[*via] {
-                    if (self.pieces[*next].way == *to) != *only {
+                    let (arriving, leaving) = (&self.pieces[*before], &self.pieces[*next]);
+                    // Within one way, going on and turning back both lead into it.
+                    let turns_back = leaving.to == arriving.from;
+                    let named = leaving.way == *to && (!same_way || turns_back == *u_turn);
+                    if named != *only {
                         self.forbidden.insert((*before, *next));
                         self.pieces[*before].restricted = true;
                     }
@@ -574,37 +612,41 @@ impl Network {
         !self.stops[stop].on_road.is_empty()
     }
 
-    /// For every way, how unlikely it is that a line runs there, in squared metres.
-    fn unlikely(&self, names: &[&str]) -> Vec<f64> {
-        let own: HashSet<usize> = names
+    /// The ways on the routes of the lines with these names, if there are any.
+    fn own_ways(&self, names: &[&str]) -> Option<Vec<bool>> {
+        let mut own = vec![false; self.ways.len()];
+        let routes = names
             .iter()
-            .filter_map(|name| self.lines.get(&self.kind.line_name(name)))
-            .flatten()
-            .copied()
-            .collect();
-        let cost = |(number, way): (usize, &Traits)| {
-            if own.contains(&number) {
-                return 0.0;
-            }
-            let mut cost = 0.0;
-            if !own.is_empty() {
-                cost += OTHER_LINE_M * OTHER_LINE_M;
-            }
-            if !way.on_route && !way.buses_only {
-                cost += NO_ROUTE_M * NO_ROUTE_M;
-                if way.minor {
-                    cost += MINOR_M * MINOR_M;
-                }
-            }
-            cost
+            .filter_map(|name| self.lines.get(&line_name(name)));
+        let mut found = false;
+        for way in routes.flatten() {
+            own[*way] = true;
+            found = true;
+        }
+        found.then_some(own)
+    }
+
+    /// How unlikely it is that a line runs on a way, in squared metres. `own` says whether the
+    /// way is on a route of the line, if it has any.
+    fn unlikely(&self, way: usize, own: Option<bool>) -> f64 {
+        let mut cost = match own {
+            Some(true) => return 0.0,
+            Some(false) => OTHER_LINE_M * OTHER_LINE_M,
+            None => 0.0,
         };
-        self.ways.iter().enumerate().map(cost).collect()
+        let way = &self.ways[way];
+        if !way.on_route && !way.buses_only {
+            cost += NO_ROUTE_M * NO_ROUTE_M;
+            if way.minor {
+                cost += MINOR_M * MINOR_M;
+            }
+        }
+        cost
     }
 
     /// The pieces within reach of a point, sorted by piece, and how badly they fit there:
     /// the squared distance, plus something for ways where the line is unlikely to run.
-    fn near(&self, p: Xy, unlikely: &[f64]) -> Vec<Fit> {
-        let own_route = |way: usize| unlikely[way] == 0.0 && self.ways[way].on_route;
+    fn near(&self, p: Xy, own: Option<&Vec<bool>>) -> Vec<Fit> {
         let mut found: Vec<Fit> = around(self.cell(p))
             .filter_map(|cell| self.grid.get(&cell))
             .flatten()
@@ -612,16 +654,17 @@ impl Network {
             .filter(|(_, (gap, _))| *gap <= self.reach)
             .map(|(piece, (gap, t))| {
                 let way = self.pieces[piece].way;
+                let own = own.map(|own| own[way]);
                 // The line is known to run on its own route, even if the shape is far off. And
                 // shapes cut through roundabouts or go around them the wrong way.
-                let gap = if self.ways[way].roundabout || own_route(way) {
+                let gap = if self.ways[way].roundabout || own == Some(true) {
                     gap.min(self.off)
                 } else {
                     gap
                 };
                 Fit {
                     piece,
-                    misfit: gap * gap + unlikely[way],
+                    misfit: gap * gap + self.unlikely(way, own),
                     at: t * self.pieces[piece].length,
                 }
             })
@@ -679,16 +722,16 @@ impl Network {
         nearest(p, self.vertices[from].1, self.vertices[to].1, 0.0)
     }
 
-    fn place(&self, p: Xy, piece: usize) -> LatLon {
+    /// The point after this fraction of a piece.
+    fn point(&self, piece: usize, fraction: f64) -> LatLon {
         let Piece { from, to, .. } = self.pieces[piece];
-        let (from, to) = (self.vertices[from].0, self.vertices[to].0);
-        from.towards(to, self.nearest(p, piece).1)
+        self.vertices[from].0.towards(self.vertices[to].0, fraction)
     }
 
-    /// How far a path that ends on this piece is from the end that it should have, and where
-    /// exactly it ends. This should be where the line ends or where the vehicle stops for the
+    /// How far a path that ends on this piece is from the end that it should have, and after
+    /// which fraction of the piece it ends. This should be where the line ends or where the vehicle stops for the
     /// last time (or first, at the other end), if the map says where that is.
-    fn end(&self, piece: usize, line_end: Xy, stops: Option<&Vec<usize>>) -> (f64, LatLon) {
+    fn end(&self, piece: usize, line_end: Xy, stops: Option<&Vec<usize>>) -> (f64, f64) {
         let stops = stops
             .into_iter()
             .flatten()
@@ -699,7 +742,7 @@ impl Network {
                 end = *stop;
             }
         }
-        (self.nearest(end, piece).0, self.place(end, piece))
+        self.nearest(end, piece)
     }
 
     /// What it costs if an end of the path is this far from where it should be.
@@ -729,7 +772,7 @@ impl Network {
             };
             stops.entry(step).or_default().push(*stop);
         }
-        let layers = self.search(&steps, &stops, &self.unlikely(names));
+        let layers = self.search(&steps, &stops, self.own_ways(names).as_ref());
         self.trace(&steps, &layers, &stops)
     }
 
@@ -740,7 +783,7 @@ impl Network {
         &self,
         steps: &[(LatLon, Xy)],
         stops: &BTreeMap<usize, Vec<usize>>,
-        unlikely: &[f64],
+        own: Option<&Vec<bool>>,
     ) -> Vec<Layer> {
         let length_cost = LENGTH_M * LENGTH_M;
         let off_cost = 2.0 * self.off * self.off;
@@ -754,7 +797,7 @@ impl Network {
         let mut layers: Vec<Layer> = Vec::with_capacity(steps.len());
         let mut open = BinaryHeap::new();
         for (i, (_, here)) in steps.iter().enumerate() {
-            let near = self.near(*here, unlikely);
+            let near = self.near(*here, own);
             let mut on: Vec<State> = near
                 .iter()
                 .map(|Fit { piece, misfit, at }| State {
@@ -898,39 +941,45 @@ impl Network {
                 }
             }
         }
-        let mut before: Option<(usize, usize)> = None;
+        // The step before, its piece, and after which fraction of the piece the path entered it.
+        // The path never goes back from there, even if the line does.
+        let mut before: Option<(usize, usize, f64)> = None;
         for (i, piece) in path {
             let (point, here) = steps[i];
+            let mut entered = 0.0;
             match (before, piece) {
-                (None, Some(piece)) if i == 0 => {
-                    let (_, start) = self.end(piece, here, stops.values().next());
-                    followed.points.push(start);
+                (None, Some(piece)) => {
+                    entered = if i == 0 {
+                        self.end(piece, here, stops.values().next()).1
+                    } else {
+                        self.nearest(here, piece).1
+                    };
+                    followed.points.push(self.point(piece, entered));
                 }
-                (None, Some(piece)) => followed.points.push(self.place(here, piece)),
-                (Some((_, old)), Some(new)) if old != new => {
+                (Some((_, old, _)), Some(new)) if old != new => {
                     let from = self.pieces[new].from;
                     followed.points.push(self.vertices[from].0);
                 }
-                (Some((i, old)), None) => {
-                    followed.points.push(self.place(steps[i].1, old));
+                (Some((.., same)), Some(_)) => entered = same,
+                (Some((i, old, entered)), None) => {
+                    let left = self.nearest(steps[i].1, old).1.max(entered);
+                    followed.points.push(self.point(old, left));
                     followed.points.push(point);
                 }
                 (None, None) => followed.points.push(point),
-                _ => {}
             }
-            if before.is_none_or(|(old, _)| old != i) && i > 0 {
+            if before.is_none_or(|(old, ..)| old != i) && i > 0 {
                 let walked = distance(steps[i - 1].1, here);
                 match piece {
                     Some(_) => followed.on_m += walked,
                     None => followed.off_m += walked,
                 }
             }
-            before = piece.map(|piece| (i, piece));
+            before = piece.map(|piece| (i, piece, entered));
         }
-        if let Some((_, piece)) = before {
-            followed
-                .points
-                .push(self.end(piece, line_end, last_stops).1);
+        if let Some((_, piece, entered)) = before {
+            let left = self.end(piece, line_end, last_stops).1.max(entered);
+            followed.points.push(self.point(piece, left));
         }
         followed
     }
@@ -1125,7 +1174,7 @@ struct Map {
 impl Map {
     /// Blocks are read in any order, so sort everything whose order could matter.
     fn sort(&mut self) {
-        self.ways.sort_unstable_by_key(|way| way.id);
+        self.ways.sort_unstable_by_key(|way| (way.id, way.kind));
         self.markers.sort_unstable_by_key(|marker| marker.object);
     }
 }
@@ -1162,10 +1211,11 @@ fn read(path: &Path, wanted: impl Fn(i64, LatLon) -> bool + Sync) -> Result<Foun
                 Element::Way(way) => {
                     let (id, tags) = (way.id(), way.tags().collect());
                     let marker = read_marker(Object::Way(id), vec![], &tags);
+                    let nodes: Vec<i64> = way.refs().collect();
                     Found {
-                        ways: Vec::from_iter(read_way(id, way.refs().collect(), &tags)),
+                        ways: read_way(id, &nodes, &tags),
                         markers: Vec::from_iter(marker.map(|marker| Marker {
-                            outline: way.refs().collect(),
+                            outline: nodes,
                             ..marker
                         })),
                         ..Found::default()
@@ -1229,7 +1279,8 @@ pub fn load(
         }
     }
     map.sort();
-    // On a long straight road the next node can be far away.
+    // On a long straight road the next node can be far away. If both are, the road is missed,
+    // but only a trip that starts and ends between two nodes could use it.
     let far: HashSet<i64> = map
         .ways
         .iter()
@@ -1298,12 +1349,13 @@ mod tests {
         let ways: Vec<Way> = ways
             .iter()
             .zip(1..)
-            .map(|((tags, points), id)| {
+            .flat_map(|((tags, points), id)| {
                 let points = points.iter().map(|point| {
                     nodes.insert(node(*point), at(*point));
                     node(*point)
                 });
-                read_way(id, points.collect(), &tags.iter().copied().collect()).unwrap()
+                let points: Vec<i64> = points.collect();
+                read_way(id, &points, &tags.iter().copied().collect())
             })
             .collect();
         let mut map = Map {
@@ -1748,6 +1800,7 @@ mod tests {
                 via: node((200.0, 0.0)),
                 to: 2,
                 only: false,
+                u_turn: false,
             });
         };
         let streets = network_with(Kind::Road, &ways[..2], rule, &[]);
@@ -1758,16 +1811,88 @@ mod tests {
     }
 
     #[test]
-    fn names_of_lines_are_compared_without_the_prefix_for_trams() {
-        for (kind, name, expected) in [
-            (Kind::Tram, "T6", "6"),
-            (Kind::Tram, "6", "6"),
-            (Kind::Road, "T-13", "T13"),
-            (Kind::Road, "830 n", "830N"),
-            (Kind::Tram, "T", "T"),
-        ] {
-            assert_eq!(kind.line_name(name), expected, "{name}");
+    fn names_of_lines_are_compared_without_spaces_and_signs() {
+        // Cities next to each other can have both a tram T1 and a tram 1.
+        for (name, expected) in [("T1", "T1"), ("1", "1"), ("T-13", "T13"), ("830 n", "830N")] {
+            assert_eq!(line_name(name), expected);
         }
+    }
+
+    #[test]
+    fn only_a_line_on_its_own_route_stays_on_a_road_far_from_its_shape() {
+        let ways: [Drawn; 1] = [(STREET, &[(0.0, 0.0), (1000.0, 0.0)])];
+        let routes = |map: &mut Map| map.routes.push(route("1", &[(Object::Way(1), "")]));
+        let streets = network_with(Kind::Road, &ways, routes, &[]);
+        let shape = [(20.0, 0.0), (300.0, 0.0), (320.0, 40.0), (700.0, 40.0)];
+        let shape = [&shape[..], &[(720.0, 0.0), (980.0, 0.0)]].concat();
+        let kept = |name: &str| follow_trip(&streets, &shape, &[], &[name]).1;
+        assert_eq!(kept("1"), 0.0);
+        // The map has no route for this line, and the street is on one of another line.
+        assert!(kept("2") > 350.0);
+    }
+
+    #[test]
+    fn a_path_never_goes_back_on_a_one_way_street() {
+        let streets = network(Kind::Road, &[(ONE_WAY, &[(0.0, 0.0), (400.0, 0.0)])]);
+        let plane = Plane::at(LAT);
+        // Both fit into one piece, so there is no other piece to show the direction.
+        for (from, to, driven) in [(196.0, 203.0, true), (203.0, 196.0, false)] {
+            let shape = Line::new(&[at((from, 1.0)), at((to, 1.0))], plane, 0.01).unwrap();
+            let points = streets.follow(&shape, &[], &[], plane).points;
+            assert_eq!(Line::new(&points, plane, 0.01).is_some(), driven);
+        }
+    }
+
+    #[test]
+    fn a_rule_against_turning_back_does_not_stop_traffic_that_goes_on() {
+        // The rule is about the middle of a street, so it leads from the street into itself.
+        let ways: [Drawn; 2] = [
+            (STREET, &[(0.0, 0.0), (200.0, 0.0), (400.0, 0.0)]),
+            (STREET, &[(200.0, 0.0), (200.0, 100.0)]),
+        ];
+        let turns = |rule: &str| {
+            let tags = HashMap::from([("type", "restriction"), ("restriction", rule)]);
+            let members = [
+                (Object::Way(1), "from"),
+                (Object::Node(node((200.0, 0.0))), "via"),
+                (Object::Way(1), "to"),
+            ];
+            let members = members.map(|(object, role)| (object, role.to_owned()));
+            let add = |map: &mut Map| {
+                if let Some(Relation::Restriction(rule)) =
+                    read_relation(&tags, members.clone().into_iter())
+                {
+                    map.restrictions.push(rule);
+                }
+            };
+            let streets = network_with(Kind::Road, &ways, add, &[]);
+            // From the west: going on, turning back and turning off.
+            let heading = |piece: usize| streets.pieces[piece].heading.map(|x| x.round() as i32);
+            let mut forbidden: Vec<[i32; 2]> = streets
+                .forbidden
+                .iter()
+                .filter(|(before, _)| heading(*before) == [1, 0])
+                .map(|(_, next)| heading(*next))
+                .collect();
+            forbidden.sort_unstable();
+            forbidden
+        };
+        assert_eq!(turns("no_u_turn"), [[-1, 0]]);
+        assert_eq!(turns("no_straight_on"), [[1, 0]]);
+        assert_eq!(turns("only_straight_on"), [[-1, 0], [0, 1]]);
+    }
+
+    #[test]
+    fn a_street_with_tracks_in_it_is_for_buses_and_trams() {
+        let tags = [
+            ("highway", "residential"),
+            ("railway", "tram"),
+            ("oneway", "yes"),
+            ("oneway:tram", "no"),
+        ];
+        let ways = read_way(1, &[], &HashMap::from(tags));
+        let found: Vec<_> = ways.iter().map(|w| (w.kind, w.backward)).collect();
+        assert_eq!(found, [(Kind::Road, false), (Kind::Tram, true)]);
     }
 
     #[test]
@@ -1785,15 +1910,14 @@ mod tests {
     #[test]
     fn tags_say_who_may_use_a_way_and_in_which_direction() {
         let read = |tags: &[(&str, &str)]| {
-            let way = read_way(1, vec![], &tags.iter().copied().collect())?;
+            let ways = read_way(1, &[], &tags.iter().copied().collect());
+            assert!(ways.len() < 2);
+            let way = ways.first()?;
             assert!(!(way.minor && way.buses_only));
             Some((way.kind, way.minor, way.forward, way.backward))
         };
-        let buses_only = |tags: &[(&str, &str)]| {
-            read_way(1, vec![], &tags.iter().copied().collect())
-                .unwrap()
-                .buses_only
-        };
+        let buses_only =
+            |tags: &[(&str, &str)]| read_way(1, &[], &tags.iter().copied().collect())[0].buses_only;
         let service = ("highway", "service");
         assert!(buses_only(&[service, ("psv", "yes"), ("vehicle", "no")]));
         assert!(buses_only(&[("highway", "busway")]));
@@ -1813,6 +1937,23 @@ mod tests {
                 &[street, ("oneway", "yes"), ("lanes:psv:backward", "1")],
                 road(false, true, true),
             ),
+            // Lanes against the traffic are in the other direction if the traffic is.
+            (
+                &[street, ("oneway", "-1"), ("lanes:psv:backward", "1")],
+                road(false, false, true),
+            ),
+            (
+                &[street, ("oneway", "-1"), ("lanes:psv:forward", "1")],
+                road(false, true, true),
+            ),
+            (
+                &[
+                    street,
+                    ("oneway", "yes"),
+                    ("bus:lanes:forward", "designated"),
+                ],
+                road(false, true, false),
+            ),
             (&[street, ("access", "private")], road(true, true, true)),
             (
                 &[street, ("access", "no"), ("bus", "yes")],
@@ -1823,6 +1964,10 @@ mod tests {
             (
                 &[("highway", "tertiary"), ("junction", "roundabout")],
                 road(false, true, false),
+            ),
+            (
+                &[("highway", "tertiary"), ("junction", "circular")],
+                road(false, true, true),
             ),
             (&[("highway", "service")], road(true, true, true)),
             (

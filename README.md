@@ -83,7 +83,8 @@ gtfs-feed-builder --osm slaskie-latest.osm.pbf --config feed.toml --output feed.
     itself or on the platform that a route lists after it. An ID more than 100 m away from the
     stop is ignored. Stops without a known position are served from the nearest road.
   - **Doors.** They are on the right, so a stop belongs to the road and direction that have
-    it on their right side.
+    it on their right side. Where a line passes a stop twice, this also decides which time it
+    stops there.
   - **Routes.** Roads on a route relation of the same line are preferred, then roads on any
     route and those that only buses may use. A shape that clearly runs elsewhere still wins,
     because routes can be out of date.

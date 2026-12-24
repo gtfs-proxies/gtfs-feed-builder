@@ -1265,3 +1265,60 @@ fn stops_and_routes_of_openstreetmap_show_which_road_a_bus_takes() {
     assert_eq!(path, ["50.249900", "50.250000"]);
     assert_eq!(known, (1, 0));
 }
+
+#[test]
+fn a_stop_on_the_other_side_of_the_street_is_served_on_the_way_back() {
+    // The trip drives past B to the turning point and stops there on the way back.
+    let source = archive("20261228_a.zip")
+        .service("1", DAILY, "20261228", "20261228")
+        .table(
+            "shapes.txt",
+            "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\n\
+             S1,1,50.25,19.00\nS1,2,50.25,19.02\nS1,3,50.25,19.00\n",
+        )
+        .trip("T1", "1", 6, &["A", "B"]);
+    let street = [(50.25, 18.99), (50.25, 19.01), (50.25, 19.03)];
+    let platform = [(50.25005, 19.0099), (50.25005, 19.0101)];
+    let ways: [OsmWay; 2] = [
+        (&[("highway", "tertiary")], &street),
+        (
+            &[("public_transport", "platform"), ("gtfs:stop_id", "B")],
+            &platform,
+        ),
+    ];
+    let route: OsmRelation = (
+        &[("type", "route"), ("route", "bus"), ("ref", "1")],
+        &[(0, 2, "stop"), (1, 2, "platform"), (1, 1, "")],
+    );
+    let metres = |bench: Bench| {
+        let feed = bench.build(std::slice::from_ref(&source)).unwrap();
+        let distances = feed.values("stop_times.txt", &["shape_dist_traveled"]);
+        distances.last().unwrap().parse::<f64>().unwrap()
+    };
+    // Without a hint, the first time is as good as the second.
+    assert!((700.0..720.0).contains(&metres(bench("2026-12-28").osm(&ways[..1]))));
+    let known = bench("2026-12-28").osm_with_stops(&ways, &[2], &[route]);
+    assert!((2120.0..2150.0).contains(&metres(known)));
+}
+
+#[test]
+fn a_shape_that_vanishes_on_the_road_is_kept_and_not_counted_as_moved() {
+    // The shape crosses the street at a right angle, so all of it is closest to one point.
+    let source = archive("20261228_a.zip")
+        .service("1", DAILY, "20261228", "20261228")
+        .table(
+            "shapes.txt",
+            "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\n\
+             S1,1,50.24998,19.00\nS1,2,50.25002,19.00\n",
+        )
+        .trip("T1", "1", 6, &["A", "B"]);
+    let ways: [OsmWay; 1] = [(
+        &[("highway", "tertiary")],
+        &[(50.25, 18.99), (50.25, 19.00), (50.25, 19.01)],
+    )];
+    let feed = bench("2026-12-28").osm(&ways).build(&[source]).unwrap();
+    let shape = feed.values("shapes.txt", &["shape_pt_lat"]);
+    assert_eq!(shape, ["50.249980", "50.250020"]);
+    let counts = &feed.report.osm["road"];
+    assert_eq!((counts.shapes, counts.shapes_fully_moved), (1, 0));
+}
