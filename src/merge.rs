@@ -1,0 +1,1178 @@
+//! Merging archives into one feed.
+//!
+//! Each date belongs to one archive. A trip runs on a date only if that date's archive
+//! contains it, so the dates of every trip are known before any service is named.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+
+use anyhow::{Context, Result, ensure};
+use csv::StringRecord;
+use rayon::prelude::*;
+
+use crate::archive::Table;
+use crate::calendar::{self, Day, Days, WEEKDAYS};
+use crate::config::Config;
+use crate::report::Report;
+use crate::shapes::{self, LatLon, Line, Plane};
+use crate::text::{clean, route_names};
+use crate::write::{Output, Rows};
+
+/// Tables that are generated rather than copied.
+const GENERATED: [&str; 7] = [
+    "attribution.txt",
+    "attributions.txt",
+    "calendar.txt",
+    "calendar_dates.txt",
+    "feed_info.txt",
+    "shapes.txt",
+    "stop_times.txt",
+];
+/// Stops further than this from their trip's shape are counted in the report.
+const FAR_FROM_SHAPE_M: f64 = 100.0;
+const TRIPS_PER_TASK: usize = 1024;
+
+/// An archive that was chosen for at least one date.
+pub struct Source {
+    pub tables: BTreeMap<String, Table>,
+    /// The dates of each service, limited to the dates this archive was chosen for.
+    pub days: BTreeMap<String, Days>,
+}
+
+/// A trip as found in one source.
+struct Found {
+    id: String,
+    service: String,
+    row: Range<usize>,
+    stop_rows: Vec<Range<usize>>,
+    /// Identifies what the trip does: its route, service, stops and times.
+    content: u64,
+    route: String,
+    block: String,
+    shape: Option<ShapeRef>,
+    calls: usize,
+    span: Option<(i32, i32)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapeRef {
+    id: String,
+    content: u64,
+}
+
+/// A trip of the merged feed, with its rows taken from the newest source that has it.
+pub struct Trip {
+    id: String,
+    source: usize,
+    found: Found,
+    pub days: Days,
+}
+
+impl Trip {
+    pub fn block(&self) -> Option<(&str, i32, i32)> {
+        let (start, end) = self.found.span?;
+        (!self.found.block.is_empty()).then_some((&self.found.block, start, end))
+    }
+}
+
+struct Stop {
+    position: Option<LatLon>,
+    parent: String,
+}
+
+struct Stops {
+    index: HashMap<String, usize>,
+    list: Vec<Stop>,
+    /// Stops that the config excludes.
+    dropped: HashSet<String>,
+}
+
+pub struct Merged {
+    pub trips: Vec<Trip>,
+    pub tables: Vec<Output>,
+}
+
+fn seconds(time: &str) -> Option<i32> {
+    let mut parts = time.split(':').map(|part| part.parse::<i32>().ok());
+    let (h, m, s) = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(h * 3600 + m * 60 + s)
+}
+
+fn optional<'a>(row: &'a StringRecord, column: Option<usize>) -> Cow<'a, str> {
+    column.map_or(Cow::Borrowed(""), |c| clean(&row[c]))
+}
+
+/// The first unused name out of `id`, `id~2`, `id~3`, ...
+fn unique(id: &str, taken: &mut HashSet<String>) -> String {
+    let name = std::iter::once(id.to_owned())
+        .chain((2..).map(|n| format!("{id}~{n}")))
+        .find(|name| !taken.contains(name))
+        .expect("the counter never runs out");
+    taken.insert(name.clone());
+    name
+}
+
+/// Read all stops, newest source first, and decide which ones to leave out.
+fn read_stops(sources: &[Source], config: &Config) -> Result<Stops> {
+    let mut stops = Stops {
+        index: HashMap::new(),
+        list: Vec::new(),
+        dropped: HashSet::new(),
+    };
+    for source in sources {
+        let table = source
+            .tables
+            .get("stops.txt")
+            .context("missing stops.txt")?;
+        let id = table.require("stop_id")?;
+        let name = table.column("stop_name");
+        let code = table.column("stop_code");
+        let lat = table.column("stop_lat");
+        let lon = table.column("stop_lon");
+        let parent = table.column("parent_station");
+        table.for_each(|_, row| {
+            let stop_id = clean(&row[id]).into_owned();
+            if stops.index.contains_key(&stop_id) || stops.dropped.contains(&stop_id) {
+                return Ok(());
+            }
+            let (code, name) = (optional(row, code), optional(row, name));
+            if config
+                .drop_stops
+                .iter()
+                .any(|rule| rule.matches(&code, &name))
+            {
+                stops.dropped.insert(stop_id);
+                return Ok(());
+            }
+            let number = |column| optional(row, column).parse::<f64>().ok();
+            let position = number(lat)
+                .zip(number(lon))
+                .map(|(lat, lon)| LatLon(lat, lon));
+            stops.index.insert(stop_id, stops.list.len());
+            stops.list.push(Stop {
+                position,
+                parent: optional(row, parent).into_owned(),
+            });
+            Ok(())
+        })?;
+    }
+    Ok(stops)
+}
+
+/// What one trip does, summed up from its `stop_times.txt` rows.
+#[derive(Default)]
+struct Calls {
+    rows: Vec<Range<usize>>,
+    hasher: DefaultHasher,
+    kept: usize,
+    span: Option<(i32, i32)>,
+}
+
+fn read_calls(table: &Table, dropped: &HashSet<String>) -> Result<HashMap<String, Calls>> {
+    let trip = table.require("trip_id")?;
+    let stop = table.require("stop_id")?;
+    let sequence = table.require("stop_sequence")?;
+    let arrival = table.require("arrival_time")?;
+    let departure = table.require("departure_time")?;
+    let pickup = table.column("pickup_type");
+    let drop_off = table.column("drop_off_type");
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut all: Vec<Calls> = Vec::new();
+    let mut last: Option<(String, usize)> = None;
+    table.for_each(|range, row| {
+        let id = clean(&row[trip]);
+        let position = match &last {
+            Some((open, position)) if *open == id => *position,
+            _ => {
+                let position = *index.entry(id.clone().into_owned()).or_insert_with(|| {
+                    all.push(Calls::default());
+                    all.len() - 1
+                });
+                last = Some((id.into_owned(), position));
+                position
+            }
+        };
+        let calls = &mut all[position];
+        match calls.rows.last_mut() {
+            Some(open) if open.end == range.start => open.end = range.end,
+            _ => calls.rows.push(range),
+        }
+        let stop = clean(&row[stop]);
+        if dropped.contains(&*stop) {
+            return Ok(());
+        }
+        calls.kept += 1;
+        let (arrives, departs) = (clean(&row[arrival]), clean(&row[departure]));
+        for time in [&arrives, &departs].into_iter().filter_map(|t| seconds(t)) {
+            let (start, end) = calls.span.unwrap_or((time, time));
+            calls.span = Some((start.min(time), end.max(time)));
+        }
+        (stop, clean(&row[sequence]), arrives, departs).hash(&mut calls.hasher);
+        (optional(row, pickup), optional(row, drop_off)).hash(&mut calls.hasher);
+        Ok(())
+    })?;
+    Ok(index
+        .into_iter()
+        .map(|(id, position)| (id, std::mem::take(&mut all[position])))
+        .collect())
+}
+
+/// A hash of each shape's points.
+fn read_shape_contents(table: &Table) -> Result<HashMap<String, u64>> {
+    let id = table.require("shape_id")?;
+    let columns = [
+        table.require("shape_pt_sequence")?,
+        table.require("shape_pt_lat")?,
+        table.require("shape_pt_lon")?,
+    ];
+    let mut hashers: HashMap<String, DefaultHasher> = HashMap::new();
+    for (shape, ranges) in table.groups(id)? {
+        let hasher = hashers.entry(shape).or_default();
+        for range in ranges {
+            table.for_each_in(range, |_, row| {
+                columns.map(|c| clean(&row[c])).hash(hasher);
+                Ok(())
+            })?;
+        }
+    }
+    Ok(hashers
+        .into_iter()
+        .map(|(id, h)| (id, h.finish()))
+        .collect())
+}
+
+/// The trips of one source that run on a date the source was chosen for.
+fn read_trips(source: &Source, dropped: &HashSet<String>) -> Result<Vec<Found>> {
+    let table = source
+        .tables
+        .get("trips.txt")
+        .context("missing trips.txt")?;
+    let stop_times = source
+        .tables
+        .get("stop_times.txt")
+        .context("missing stop_times.txt")?;
+    let (calls, shapes) = rayon::join(
+        || read_calls(stop_times, dropped),
+        || {
+            source
+                .tables
+                .get("shapes.txt")
+                .map(read_shape_contents)
+                .transpose()
+        },
+    );
+    let (mut calls, shapes) = (calls?, shapes?.unwrap_or_default());
+    let id = table.require("trip_id")?;
+    let service = table.require("service_id")?;
+    let route = table.require("route_id")?;
+    let block = table.column("block_id");
+    let shape = table.column("shape_id");
+    let mut seen = HashSet::new();
+    let mut trips = Vec::new();
+    table.for_each(|range, row| {
+        let id = clean(&row[id]).into_owned();
+        ensure!(
+            seen.insert(id.clone()),
+            "trips.txt: trip_id {id:?} appears twice"
+        );
+        let service = clean(&row[service]).into_owned();
+        if source.days.get(&service).is_none_or(Days::is_empty) {
+            return Ok(());
+        }
+        let calls = calls.remove(&id).unwrap_or_default();
+        let route = clean(&row[route]).into_owned();
+        let shape_id = optional(row, shape);
+        let mut hasher = calls.hasher;
+        (&service, &route).hash(&mut hasher);
+        trips.push(Found {
+            shape: shapes.get(&*shape_id).map(|content| ShapeRef {
+                id: shape_id.into_owned(),
+                content: *content,
+            }),
+            block: optional(row, block).into_owned(),
+            id,
+            service,
+            row: range,
+            stop_rows: calls.rows,
+            content: hasher.finish(),
+            route,
+            calls: calls.kept,
+            span: calls.span,
+        });
+        Ok(())
+    })?;
+    Ok(trips)
+}
+
+/// Combine the trips of all sources. The same trip in several sources becomes one trip
+/// that runs on all of their dates; a trip whose content differs is kept separately.
+fn combine(sources: &[Source], found: Vec<Vec<Found>>, report: &mut Report) -> Vec<Trip> {
+    let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut trips: Vec<Trip> = Vec::new();
+    for (source, list) in found.into_iter().enumerate() {
+        for trip in list {
+            let days = &sources[source].days[&trip.service];
+            let versions = by_id.entry(trip.id.clone()).or_default();
+            match versions
+                .iter()
+                .find(|v| trips[**v].found.content == trip.content)
+            {
+                Some(same) => trips[*same].days.extend(days),
+                None => {
+                    versions.push(trips.len());
+                    trips.push(Trip {
+                        id: String::new(),
+                        source,
+                        days: days.clone(),
+                        found: trip,
+                    });
+                }
+            }
+        }
+    }
+    report.trips_with_several_versions = by_id.values().filter(|v| v.len() > 1).count();
+    // Sources are ordered newest first, so the newest version keeps the plain ID.
+    let mut taken: HashSet<String> = HashSet::with_capacity(trips.len());
+    let (first, later): (Vec<_>, Vec<_>) = by_id
+        .values()
+        .flat_map(|v| v.iter().enumerate())
+        .partition(|(n, _)| *n == 0);
+    for (_, index) in first {
+        trips[*index].id = trips[*index].found.id.clone();
+        taken.insert(trips[*index].id.clone());
+    }
+    let mut later: Vec<usize> = later.into_iter().map(|(_, index)| *index).collect();
+    later.sort_unstable();
+    for index in later {
+        trips[index].id = unique(&trips[index].found.id, &mut taken);
+    }
+    trips.sort_by(|a, b| a.id.cmp(&b.id));
+    trips
+}
+
+/// The output columns of a table, and where each source keeps them.
+struct Layout {
+    columns: Vec<String>,
+    places: Vec<Vec<Option<usize>>>,
+}
+
+impl Layout {
+    fn new(sources: &[Source], name: &str, config: &Config, extra: &[&str]) -> Self {
+        let dropped = config.drop_columns.get(name);
+        let mut columns: Vec<String> = Vec::new();
+        let given = sources
+            .iter()
+            .filter_map(|source| source.tables.get(name))
+            .flat_map(|table| table.columns.iter().map(String::as_str))
+            .filter(|c| !dropped.is_some_and(|d| d.iter().any(|x| x == c)));
+        for column in given.chain(extra.iter().copied()) {
+            if !columns.iter().any(|c| c == column) {
+                columns.push(column.to_owned());
+            }
+        }
+        let places = sources
+            .iter()
+            .map(|source| {
+                let table = source.tables.get(name);
+                columns
+                    .iter()
+                    .map(|column| table.and_then(|t| t.column(column)))
+                    .collect()
+            })
+            .collect();
+        Self { columns, places }
+    }
+
+    fn column(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c == name)
+    }
+
+    /// The cleaned values of a source row in output order.
+    fn fields<'a>(&self, source: usize, row: &'a StringRecord) -> Vec<Cow<'a, str>> {
+        self.places[source]
+            .iter()
+            .map(|place| optional(row, *place))
+            .collect()
+    }
+}
+
+/// IDs that are present in the merged feed.
+struct Present {
+    routes: HashSet<String>,
+    stops: HashSet<String>,
+}
+
+/// Which columns of a layout refer to routes and stops.
+struct References {
+    route: Option<usize>,
+    stop: Option<usize>,
+}
+
+impl References {
+    fn new(layout: &Layout) -> Self {
+        Self {
+            route: layout.column("route_id"),
+            stop: layout.column("stop_id"),
+        }
+    }
+
+    fn hold(&self, fields: &[Cow<str>], present: &Present) -> bool {
+        let ok = |column: Option<usize>, ids: &HashSet<String>| {
+            column.is_none_or(|c| fields[c].is_empty() || ids.contains(&*fields[c]))
+        };
+        ok(self.route, &present.routes) && ok(self.stop, &present.stops)
+    }
+}
+
+/// Visit the rows of one trip in one source.
+fn rows_of<'a>(
+    table: &'a Table,
+    ranges: &'a [Range<usize>],
+    mut visit: impl FnMut(&StringRecord) -> Result<()>,
+) -> Result<()> {
+    ranges
+        .iter()
+        .try_for_each(|range| table.for_each_in(range.clone(), |_, row| visit(row)))
+}
+
+struct Geometry {
+    /// Output shape ID and line, sorted by ID.
+    lines: Vec<(String, Line)>,
+    /// For each trip, its line and stop placement.
+    trips: Vec<Option<(usize, usize)>>,
+    placements: Vec<Vec<i64>>,
+}
+
+fn read_line(
+    sources: &[Source],
+    source: usize,
+    id: &str,
+    groups: &ShapeRows,
+) -> Result<Vec<LatLon>> {
+    let table = &sources[source].tables["shapes.txt"];
+    let sequence = table.require("shape_pt_sequence")?;
+    let lat = table.require("shape_pt_lat")?;
+    let lon = table.require("shape_pt_lon")?;
+    let mut points = Vec::new();
+    rows_of(table, &groups[source][id], |row| {
+        let number = |column: usize| {
+            clean(&row[column])
+                .parse::<f64>()
+                .with_context(|| format!("shapes.txt: invalid number in {row:?}"))
+        };
+        points.push((number(sequence)?, LatLon(number(lat)?, number(lon)?)));
+        Ok(())
+    })?;
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(points.into_iter().map(|(_, point)| point).collect())
+}
+
+type ShapeRows = Vec<HashMap<String, Vec<Range<usize>>>>;
+
+/// Build the shapes in use and find where each trip's stops lie on them.
+fn geometry(
+    sources: &[Source],
+    trips: &[Trip],
+    stops: &Stops,
+    config: &Config,
+    report: &mut Report,
+) -> Result<Geometry> {
+    // One entry per distinct shape, taken from the newest source that has it.
+    let mut wanted: HashMap<&ShapeRef, usize> = HashMap::new();
+    for trip in trips {
+        if let Some(shape) = &trip.found.shape {
+            let source = wanted.entry(shape).or_insert(trip.source);
+            *source = trip.source.min(*source);
+        }
+    }
+    let mut wanted: Vec<(&ShapeRef, usize)> = wanted.into_iter().collect();
+    wanted.sort_by(|a, b| (&a.0.id, a.1, a.0.content).cmp(&(&b.0.id, b.1, b.0.content)));
+    let mut taken: HashSet<String> = wanted.iter().map(|(shape, _)| shape.id.clone()).collect();
+    let mut previous = None;
+    let mut names = Vec::with_capacity(wanted.len());
+    for (shape, _) in &wanted {
+        if previous == Some(&shape.id) {
+            report.shapes_with_several_versions += 1;
+            names.push(unique(&shape.id, &mut taken));
+        } else {
+            names.push(shape.id.clone());
+        }
+        previous = Some(&shape.id);
+    }
+
+    let groups: ShapeRows = sources
+        .par_iter()
+        .map(|source| match source.tables.get("shapes.txt") {
+            Some(table) => table.groups(table.require("shape_id")?),
+            None => Ok(HashMap::new()),
+        })
+        .collect::<Result<_>>()?;
+    let raw: Vec<Vec<LatLon>> = wanted
+        .par_iter()
+        .map(|(shape, source)| read_line(sources, *source, &shape.id, &groups))
+        .collect::<Result<_>>()?;
+    report.shapes.source = raw.len();
+    report.shapes.source_points = raw.iter().map(Vec::len).sum();
+    let latitudes = raw.iter().flatten().map(|p| p.0);
+    let plane = Plane::at(latitudes.sum::<f64>() / report.shapes.source_points.max(1) as f64);
+    let tolerance = config.shapes.tolerance_m;
+    let built: Vec<Option<Line>> = raw
+        .par_iter()
+        .map(|points| Line::new(points, plane, tolerance))
+        .collect();
+
+    // Share equal lines and drop the ones that nothing refers to any more.
+    let mut lines = Vec::new();
+    let mut position: HashMap<&ShapeRef, usize> = HashMap::new();
+    for (((shape, _), name), line) in wanted.iter().zip(names).zip(built) {
+        if let Some(line) = line {
+            position.insert(shape, lines.len());
+            lines.push((name, line));
+        } else {
+            report.shapes.without_length += 1;
+        }
+    }
+    let (names, lines): (Vec<String>, Vec<Line>) = lines.into_iter().unzip();
+    let shared = shapes::share(&lines, tolerance);
+
+    // Many trips have the same stops on the same line; place each combination once.
+    let layout: Vec<_> = sources
+        .iter()
+        .map(|source| {
+            let table = &source.tables["stop_times.txt"];
+            Ok((
+                table,
+                table.require("stop_id")?,
+                table.require("stop_sequence")?,
+                table.column("shape_dist_traveled"),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    type Pattern = (usize, Vec<(usize, Option<i64>)>);
+    let patterns: Vec<Option<Pattern>> = trips
+        .par_iter()
+        .map(|trip| {
+            let Some(line) = trip.found.shape.as_ref().and_then(|s| position.get(s)) else {
+                return Ok(None);
+            };
+            let (table, stop, sequence, hint) = layout[trip.source];
+            let mut calls = Vec::with_capacity(trip.found.calls);
+            rows_of(table, &trip.found.stop_rows, |row| {
+                if let Some(index) = stops.index.get(&*clean(&row[stop])) {
+                    let hint = config.shapes.source_distance_unit_m.and_then(|unit| {
+                        let value = optional(row, hint).parse::<f64>().ok()?;
+                        Some((value * unit).round() as i64)
+                    });
+                    calls.push((sequence_of(row, sequence)?, *index, hint));
+                }
+                Ok(())
+            })?;
+            calls.sort_by_key(|call| call.0);
+            let located = calls
+                .iter()
+                .all(|call| stops.list[call.1].position.is_some());
+            let calls = calls
+                .into_iter()
+                .map(|(_, stop, hint)| (stop, hint))
+                .collect();
+            Ok(located.then_some((shared[*line], calls)))
+        })
+        .collect::<Result<_>>()?;
+    let mut index: HashMap<&Pattern, usize> = HashMap::new();
+    let mut distinct: Vec<&Pattern> = Vec::new();
+    let trips: Vec<Option<(usize, usize)>> = patterns
+        .iter()
+        .map(|pattern| {
+            let pattern = pattern.as_ref()?;
+            let placement = *index.entry(pattern).or_insert_with(|| {
+                distinct.push(pattern);
+                distinct.len() - 1
+            });
+            Some((pattern.0, placement))
+        })
+        .collect();
+    let placed: Vec<shapes::Placement> = distinct
+        .par_iter()
+        .map(|(line, calls)| {
+            let xy: Vec<_> = calls
+                .iter()
+                .filter_map(|(stop, _)| stops.list[*stop].position)
+                .map(|position| plane.project(position))
+                .collect();
+            let hints: Vec<_> = calls
+                .iter()
+                .map(|(_, hint)| hint.map(|h| h as f64))
+                .collect();
+            shapes::place(&lines[*line], &xy, &hints)
+        })
+        .collect();
+    report.stop_patterns = placed.len();
+    report.stop_patterns_far_from_shape = placed
+        .iter()
+        .filter(|p| p.worst_gap > FAR_FROM_SHAPE_M)
+        .count();
+
+    let used: BTreeSet<usize> = trips.iter().flatten().map(|(line, _)| *line).collect();
+    let renumbered: HashMap<usize, usize> = used
+        .iter()
+        .enumerate()
+        .map(|(new, old)| (*old, new))
+        .collect();
+    let lines: Vec<(String, Line)> = names
+        .into_iter()
+        .zip(lines)
+        .enumerate()
+        .filter(|(old, _)| used.contains(old))
+        .map(|(_, line)| line)
+        .collect();
+    report.shapes.written = lines.len();
+    report.shapes.written_points = lines.iter().map(|(_, line)| line.points.len()).sum();
+    Ok(Geometry {
+        lines,
+        trips: trips
+            .into_iter()
+            .map(|t| t.map(|(line, placement)| (renumbered[&line], placement)))
+            .collect(),
+        placements: placed.into_iter().map(|p| p.along).collect(),
+    })
+}
+
+fn sequence_of(row: &StringRecord, column: usize) -> Result<u32> {
+    clean(&row[column])
+        .parse()
+        .with_context(|| format!("stop_times.txt: invalid stop_sequence in {row:?}"))
+}
+
+fn metres(centimetres: i64) -> String {
+    format!("{}.{:02}", centimetres / 100, centimetres % 100)
+}
+
+/// Run `write` over all trips in parallel, keeping their order.
+fn per_trip<'t>(
+    trips: &'t [Trip],
+    write: impl Fn(usize, &'t Trip, &mut Rows) -> Result<()> + Sync,
+) -> Result<Vec<Rows>> {
+    trips
+        .par_chunks(TRIPS_PER_TASK)
+        .enumerate()
+        .map(|(chunk, trips)| {
+            let mut rows = Rows::default();
+            for (offset, trip) in trips.iter().enumerate() {
+                write(chunk * TRIPS_PER_TASK + offset, trip, &mut rows)?;
+            }
+            Ok(rows)
+        })
+        .collect()
+}
+
+fn write_trips(
+    sources: &[Source],
+    config: &Config,
+    trips: &[Trip],
+    services: &BTreeMap<(String, Days), String>,
+    geometry: &Geometry,
+) -> Result<Output> {
+    let layout = Layout::new(sources, "trips.txt", config, &[]);
+    let id = layout.column("trip_id").context("trips.txt: no trip_id")?;
+    let service = layout
+        .column("service_id")
+        .context("trips.txt: no service_id")?;
+    let shape = layout.column("shape_id");
+    let rows = per_trip(trips, |index, trip, rows| {
+        let table = &sources[trip.source].tables["trips.txt"];
+        table.for_each_in(trip.found.row.clone(), |_, row| {
+            let mut fields = layout.fields(trip.source, row);
+            fields[id] = Cow::Borrowed(&trip.id);
+            let key = (trip.found.service.clone(), trip.days.clone());
+            fields[service] = Cow::Borrowed(&services[&key]);
+            if let Some(shape) = shape {
+                fields[shape] = geometry.trips[index]
+                    .map_or("", |(line, _)| geometry.lines[line].0.as_str())
+                    .into();
+            }
+            rows.push(fields.iter().map(|f| f.as_bytes()))
+        })
+    })?;
+    Output::new("trips.txt", &layout.columns, rows)
+}
+
+fn write_stop_times(
+    sources: &[Source],
+    config: &Config,
+    trips: &[Trip],
+    stops: &Stops,
+    geometry: &Geometry,
+) -> Result<Output> {
+    let name = "stop_times.txt";
+    let layout = Layout::new(sources, name, config, &["shape_dist_traveled"]);
+    let column = |name: &str| {
+        layout
+            .column(name)
+            .with_context(|| format!("stop_times.txt: no {name}"))
+    };
+    let (id, stop, sequence) = (
+        column("trip_id")?,
+        column("stop_id")?,
+        column("stop_sequence")?,
+    );
+    let distance = column("shape_dist_traveled")?;
+    let rows = per_trip(trips, |index, trip, rows| {
+        let mut records = Vec::with_capacity(trip.found.calls);
+        rows_of(
+            &sources[trip.source].tables[name],
+            &trip.found.stop_rows,
+            |row| {
+                let fields: Vec<String> = layout
+                    .fields(trip.source, row)
+                    .into_iter()
+                    .map(Cow::into_owned)
+                    .collect();
+                if stops.index.contains_key(&fields[stop]) {
+                    records.push((fields[sequence].parse::<u32>()?, fields));
+                }
+                Ok(())
+            },
+        )?;
+        records.sort_by_key(|record| record.0);
+        let along = geometry.trips[index].map(|(_, placement)| &geometry.placements[placement]);
+        for (call, (_, mut fields)) in records.into_iter().enumerate() {
+            fields[id].clone_from(&trip.id);
+            fields[distance] = along.map_or_else(String::new, |along| metres(along[call]));
+            rows.push(&fields)?;
+        }
+        Ok(())
+    })?;
+    Output::new(name, &layout.columns, rows)
+}
+
+fn write_shapes(geometry: &Geometry) -> Result<Output> {
+    let columns = [
+        "shape_id",
+        "shape_pt_lat",
+        "shape_pt_lon",
+        "shape_pt_sequence",
+        "shape_dist_traveled",
+    ];
+    let rows = geometry
+        .lines
+        .par_iter()
+        .map(|(id, line)| {
+            let mut rows = Rows::default();
+            for (index, (point, along)) in line.points.iter().zip(&line.along).enumerate() {
+                rows.push([
+                    id.clone(),
+                    format!("{:.6}", point.0),
+                    format!("{:.6}", point.1),
+                    index.to_string(),
+                    metres(*along),
+                ])?;
+            }
+            Ok(rows)
+        })
+        .collect::<Result<_>>()?;
+    Output::new("shapes.txt", &columns, rows)
+}
+
+fn write_calendar(services: &BTreeMap<(String, Days), String>) -> Result<Vec<Output>> {
+    let mut by_name: Vec<(&String, &Days)> = services
+        .iter()
+        .map(|((_, days), name)| (name, days))
+        .collect();
+    by_name.sort();
+    let (mut rows, mut exceptions) = (Rows::default(), Rows::default());
+    for (name, days) in by_name {
+        let pattern = calendar::describe(days).context("service without dates")?;
+        let mut fields = vec![name.clone()];
+        fields.extend(pattern.weekdays.map(|on| u8::from(on).to_string()));
+        fields.extend([pattern.start.to_string(), pattern.end.to_string()]);
+        rows.push(fields)?;
+        for (day, added) in pattern.exceptions {
+            let kind = if added { "1" } else { "2" };
+            exceptions.push([name.as_str(), &day.to_string(), kind])?;
+        }
+    }
+    let mut columns = vec!["service_id"];
+    columns.extend(WEEKDAYS);
+    columns.extend(["start_date", "end_date"]);
+    let mut tables = vec![Output::new("calendar.txt", &columns, vec![rows])?];
+    if exceptions.count > 0 {
+        let columns = ["service_id", "date", "exception_type"];
+        tables.push(Output::new(
+            "calendar_dates.txt",
+            &columns,
+            vec![exceptions],
+        )?);
+    }
+    Ok(tables)
+}
+
+fn write_feed_info(
+    config: &Config,
+    version: &str,
+    trips_per_day: &BTreeMap<Day, usize>,
+) -> Result<Output> {
+    let day =
+        |entry: Option<(&Day, &usize)>| entry.map_or_else(String::new, |(d, _)| d.to_string());
+    let info = &config.feed_info;
+    let mut rows = Rows::default();
+    rows.push([
+        info.publisher_name.as_str(),
+        &info.publisher_url,
+        &info.lang,
+        &day(trips_per_day.first_key_value()),
+        &day(trips_per_day.last_key_value()),
+        version,
+        &info.contact_url,
+    ])?;
+    let columns = [
+        "feed_publisher_name",
+        "feed_publisher_url",
+        "feed_lang",
+        "feed_start_date",
+        "feed_end_date",
+        "feed_version",
+        "feed_contact_url",
+    ];
+    Output::new("feed_info.txt", &columns, vec![rows])
+}
+
+fn write_attribution(config: &Config) -> Result<Output> {
+    let mut rows = Rows::default();
+    let flag = |on| if on { "1" } else { "0" };
+    for a in &config.attribution {
+        rows.push([
+            a.organization_name.as_str(),
+            &a.url,
+            flag(a.producer),
+            flag(a.operator),
+            flag(a.authority),
+        ])?;
+    }
+    let columns = [
+        "organization_name",
+        "attribution_url",
+        "is_producer",
+        "is_operator",
+        "is_authority",
+    ];
+    // The published feeds and their tools use this name, not GTFS's attributions.txt.
+    Output::new("attribution.txt", &columns, vec![rows])
+}
+
+/// The columns that identify a row, for tables where the newest row wins.
+fn key_columns(name: &str, config: &Config) -> Option<Vec<String>> {
+    let standard: &[&str] = match name {
+        "agency.txt" => &["agency_id"],
+        "fare_attributes.txt" => &["fare_id"],
+        "fare_rules.txt" => &[
+            "fare_id",
+            "route_id",
+            "origin_id",
+            "destination_id",
+            "contains_id",
+        ],
+        "routes.txt" => &["route_id"],
+        "stops.txt" => &["stop_id"],
+        _ => return config.tables.get(name).cloned(),
+    };
+    Some(standard.iter().map(|c| (*c).to_owned()).collect())
+}
+
+struct Copied {
+    output: Output,
+    left_out: usize,
+    warning: Option<String>,
+}
+
+/// Copy a table whose rows belong to trips: each trip brings its own rows along.
+fn copy_trip_table(
+    sources: &[Source],
+    config: &Config,
+    name: &str,
+    trips: &[Trip],
+    present: &Present,
+) -> Result<Copied> {
+    let layout = Layout::new(sources, name, config, &[]);
+    let id = layout
+        .column("trip_id")
+        .with_context(|| format!("{name}: no trip_id"))?;
+    let references = References::new(&layout);
+    let groups: ShapeRows = sources
+        .par_iter()
+        .map(|source| match source.tables.get(name) {
+            Some(table) => table.groups(table.require("trip_id")?),
+            None => Ok(HashMap::new()),
+        })
+        .collect::<Result<_>>()?;
+    let left_out = std::sync::atomic::AtomicUsize::new(0);
+    let rows = per_trip(trips, |_, trip, rows| {
+        let Some(ranges) = groups[trip.source].get(&trip.found.id) else {
+            return Ok(());
+        };
+        rows_of(&sources[trip.source].tables[name], ranges, |row| {
+            let mut fields = layout.fields(trip.source, row);
+            if !references.hold(&fields, present) {
+                left_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+            fields[id] = Cow::Borrowed(&trip.id);
+            rows.push(fields.iter().map(|f| f.as_bytes()))
+        })
+    })?;
+    Ok(Copied {
+        output: Output::new(name, &layout.columns, rows)?,
+        left_out: left_out.into_inner(),
+        warning: None,
+    })
+}
+
+/// Copy a table where the newest row for each key wins.
+fn copy_keyed_table(
+    sources: &[Source],
+    config: &Config,
+    name: &str,
+    services: &HashMap<&str, Vec<&str>>,
+    present: &Present,
+) -> Result<Copied> {
+    let layout = Layout::new(sources, name, config, &[]);
+    let references = References::new(&layout);
+    let service = layout.column("service_id");
+    let key = key_columns(name, config);
+    let warning = key.is_none().then(|| {
+        format!("{name} has no known key; copied every distinct row. Add it to [tables].")
+    });
+    let key: Vec<usize> = match key {
+        Some(columns) => {
+            let present = columns
+                .iter()
+                .filter_map(|c| layout.column(c))
+                .collect::<Vec<_>>();
+            ensure!(
+                !present.is_empty(),
+                "{name}: missing key columns {columns:?}"
+            );
+            present
+        }
+        None => (0..layout.columns.len()).collect(),
+    };
+    let long_name = layout
+        .column("route_long_name")
+        .filter(|_| name == "routes.txt");
+    let desc = layout.column("route_desc").filter(|_| name == "routes.txt");
+    let coordinates =
+        ["stop_lat", "stop_lon"].map(|c| layout.column(c).filter(|_| name == "stops.txt"));
+
+    let mut seen = HashSet::new();
+    let mut kept: Vec<Vec<String>> = Vec::new();
+    let mut left_out = 0;
+    for (index, source) in sources.iter().enumerate() {
+        let Some(table) = source.tables.get(name) else {
+            continue;
+        };
+        table.for_each(|_, row| {
+            let mut fields = layout.fields(index, row);
+            if !seen.insert(
+                key.iter()
+                    .map(|c| fields[*c].to_string())
+                    .collect::<Vec<_>>(),
+            ) {
+                return Ok(());
+            }
+            if !references.hold(&fields, present) {
+                left_out += 1;
+                return Ok(());
+            }
+            if let (Some(name), Some(desc)) = (long_name, desc) {
+                let (new_name, new_desc) = route_names(&fields[name], &fields[desc]);
+                fields[name] = new_name.into();
+                fields[desc] = new_desc.into();
+            }
+            for column in coordinates.into_iter().flatten() {
+                if let Ok(value) = fields[column].parse::<f64>() {
+                    fields[column] = format!("{value:.6}").into();
+                }
+            }
+            let fields: Vec<String> = fields.into_iter().map(Cow::into_owned).collect();
+            let Some(service) = service else {
+                kept.push(fields);
+                return Ok(());
+            };
+            // One row for every service that the original was split into.
+            match services.get(fields[service].as_str()) {
+                Some(names) => kept.extend(names.iter().map(|name| {
+                    let mut fields = fields.clone();
+                    fields[service] = (*name).to_owned();
+                    fields
+                })),
+                None => left_out += 1,
+            }
+            Ok(())
+        })?;
+    }
+    kept.sort_by(|a, b| {
+        let by_key = key.iter().map(|c| a[*c].cmp(&b[*c]));
+        by_key
+            .fold(std::cmp::Ordering::Equal, std::cmp::Ordering::then)
+            .then_with(|| a.cmp(b))
+    });
+    let mut rows = Rows::default();
+    for fields in kept {
+        rows.push(&fields)?;
+    }
+    Ok(Copied {
+        output: Output::new(name, &layout.columns, vec![rows])?,
+        left_out,
+        warning,
+    })
+}
+
+/// Merge the sources, ordered newest first, into the tables of one feed.
+pub fn merge(
+    sources: &[Source],
+    config: &Config,
+    version: &str,
+    report: &mut Report,
+) -> Result<Merged> {
+    let stops = read_stops(sources, config)?;
+    let found = sources
+        .par_iter()
+        .map(|source| read_trips(source, &stops.dropped))
+        .collect::<Result<Vec<_>>>()?;
+    let mut trips = combine(sources, found, report);
+
+    let mut routes = HashSet::new();
+    for source in sources {
+        let table = source
+            .tables
+            .get("routes.txt")
+            .context("missing routes.txt")?;
+        let id = table.require("route_id")?;
+        table.for_each(|_, row| {
+            routes.insert(clean(&row[id]).into_owned());
+            Ok(())
+        })?;
+    }
+    trips.retain(|trip| {
+        let short = trip.found.calls < 2;
+        let lost = !routes.contains(&trip.found.route);
+        report.dropped_trips.fewer_than_two_stops += usize::from(short);
+        report.dropped_trips.unknown_route += usize::from(lost && !short);
+        !short && !lost
+    });
+
+    // Stops in use, plus the stations they belong to.
+    let mut used: HashSet<String> = trips
+        .par_iter()
+        .map(|trip| {
+            let table = &sources[trip.source].tables["stop_times.txt"];
+            let stop = table.require("stop_id")?;
+            let mut ids = Vec::with_capacity(trip.found.calls);
+            rows_of(table, &trip.found.stop_rows, |row| {
+                let id = clean(&row[stop]);
+                if !stops.dropped.contains(&*id) {
+                    ensure!(
+                        stops.index.contains_key(&*id),
+                        "trip {}: stop {id} is not in stops.txt",
+                        trip.id
+                    );
+                    ids.push(id.into_owned());
+                }
+                Ok(())
+            })?;
+            Ok(ids)
+        })
+        .try_fold(
+            HashSet::new,
+            |mut all: HashSet<String>, ids: Result<Vec<String>>| {
+                all.extend(ids?);
+                anyhow::Ok(all)
+            },
+        )
+        .try_reduce(HashSet::new, |mut a, b| {
+            a.extend(b);
+            Ok(a)
+        })?;
+    let mut open: Vec<String> = used.iter().cloned().collect();
+    while let Some(id) = open.pop() {
+        if let Some(index) = stops.index.get(&id) {
+            let parent = &stops.list[*index].parent;
+            if !parent.is_empty() && used.insert(parent.clone()) {
+                open.push(parent.clone());
+            }
+        }
+    }
+    let present = Present {
+        routes: trips.iter().map(|trip| trip.found.route.clone()).collect(),
+        stops: used,
+    };
+
+    let pairs: BTreeSet<(String, Days)> = trips
+        .iter()
+        .map(|trip| (trip.found.service.clone(), trip.days.clone()))
+        .collect();
+    let services = calendar::name_services(&pairs);
+    let mut split: HashMap<&str, Vec<&str>> = HashMap::new();
+    for ((base, _), name) in &services {
+        split.entry(base).or_default().push(name);
+    }
+    report.services = services.len();
+    report.trips = trips.len();
+
+    let mut trips_per_day: BTreeMap<Day, usize> = BTreeMap::new();
+    for day in trips.iter().flat_map(|trip| &trip.days) {
+        *trips_per_day.entry(*day).or_default() += 1;
+    }
+
+    let geometry = geometry(sources, &trips, &stops, config, report)?;
+    let mut tables = write_calendar(&services)?;
+    tables.push(write_feed_info(config, version, &trips_per_day)?);
+    if !config.attribution.is_empty() {
+        tables.push(write_attribution(config)?);
+    }
+    let (trip_table, stop_times) = rayon::join(
+        || write_trips(sources, config, &trips, &services, &geometry),
+        || write_stop_times(sources, config, &trips, &stops, &geometry),
+    );
+    tables.extend([trip_table?, stop_times?]);
+    if !geometry.lines.is_empty() {
+        tables.push(write_shapes(&geometry)?);
+    }
+
+    let names: BTreeSet<&String> = sources
+        .iter()
+        .flat_map(|source| source.tables.keys())
+        .filter(|name| !GENERATED.contains(&name.as_str()) && *name != "trips.txt")
+        .collect();
+    let copied = names
+        .into_par_iter()
+        .map(|name| {
+            let by_trip = sources
+                .iter()
+                .filter_map(|source| source.tables.get(name))
+                .any(|table| table.column("trip_id").is_some());
+            if by_trip {
+                copy_trip_table(sources, config, name, &trips, &present)
+            } else {
+                copy_keyed_table(sources, config, name, &split, &present)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for table in copied {
+        if table.left_out > 0 {
+            report
+                .rows_left_out
+                .insert(table.output.name.clone(), table.left_out);
+        }
+        report.warnings.extend(table.warning);
+        tables.push(table.output);
+    }
+    tables.sort_by(|a, b| a.name.cmp(&b.name));
+    report.trips_per_day = trips_per_day
+        .iter()
+        .map(|(day, n)| (day.iso(), *n))
+        .collect();
+    report.tables = tables.iter().map(|t| (t.name.clone(), t.rows)).collect();
+    Ok(Merged { trips, tables })
+}

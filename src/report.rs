@@ -1,0 +1,50 @@
+//! What the build did, for logs and for the publishing workflow.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+#[derive(Debug, Default, Serialize)]
+pub struct Report {
+    pub feed_version: String,
+    /// Archives in use, newest first, with the dates each one was chosen for.
+    pub archives: Vec<ArchiveUse>,
+    /// Archives that no longer decide any date and can be deleted.
+    pub unused_archives: Vec<String>,
+    pub trips_per_day: BTreeMap<String, usize>,
+    pub trips: usize,
+    pub services: usize,
+    pub trips_with_several_versions: usize,
+    pub shapes_with_several_versions: usize,
+    pub dropped_trips: DroppedTrips,
+    pub trips_overlapping_in_block: usize,
+    pub shapes: ShapeCounts,
+    pub stop_patterns: usize,
+    pub stop_patterns_far_from_shape: usize,
+    /// Rows about stops, routes or services that are not in the feed.
+    pub rows_left_out: BTreeMap<String, usize>,
+    /// Rows written, by table.
+    pub tables: BTreeMap<String, usize>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArchiveUse {
+    pub name: String,
+    pub days: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct DroppedTrips {
+    pub fewer_than_two_stops: usize,
+    pub unknown_route: usize,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ShapeCounts {
+    pub source: usize,
+    pub source_points: usize,
+    pub without_length: usize,
+    pub written: usize,
+    pub written_points: usize,
+}
