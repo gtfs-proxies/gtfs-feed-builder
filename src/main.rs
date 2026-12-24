@@ -22,6 +22,8 @@ Options:
   --require-days N        Fail unless today and the following days, N in total,
                           all have trips [default: 1]
   --today YYYY-MM-DD      Pretend it is this date [default: the current UTC date]
+  --osm FILE              Move shapes onto the roads and tram tracks of this OpenStreetMap
+                          extract (.osm.pbf)
   --report FILE           Write a JSON report
   -h, --help              Show this help
   -V, --version           Show the version
@@ -36,7 +38,7 @@ struct Args {
 fn parse_args() -> Result<Option<Args>> {
     let (mut config, mut output, mut report, mut today) = (None, None, None, None);
     let (mut inputs, mut feed_version) = (Vec::new(), String::new());
-    let (mut keep_past_days, mut require_days) = (0, 1);
+    let (mut keep_past_days, mut require_days, mut osm) = (0, 1, None);
     let mut parser = lexopt::Parser::from_env();
     let path = |value: OsString| Some(PathBuf::from(value));
     while let Some(arg) = parser.next()? {
@@ -47,6 +49,7 @@ fn parse_args() -> Result<Option<Args>> {
             Long("feed-version") => feed_version = parser.value()?.string()?,
             Long("keep-past-days") => keep_past_days = parser.value()?.parse()?,
             Long("require-days") => require_days = parser.value()?.parse()?,
+            Long("osm") => osm = path(parser.value()?),
             Long("today") => today = Some(Day::parse(&parser.value()?.string()?)?),
             Short('h') | Long("help") => {
                 print!("{HELP}");
@@ -68,6 +71,7 @@ fn parse_args() -> Result<Option<Args>> {
             today: today.map_or_else(Day::today, Ok)?,
             keep_past_days,
             require_days,
+            osm,
         },
         config: config.context("missing --config")?,
         report,

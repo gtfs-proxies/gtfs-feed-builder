@@ -5,6 +5,7 @@ mod calendar;
 mod check;
 mod config;
 mod merge;
+mod osm;
 mod report;
 mod shapes;
 mod text;
@@ -32,6 +33,8 @@ pub struct Options {
     pub keep_past_days: u16,
     /// How many dates from `today` on must have trips.
     pub require_days: u16,
+    /// OpenStreetMap extract (`.osm.pbf`) whose roads and tram tracks the shapes should follow.
+    pub osm: Option<PathBuf>,
 }
 
 /// The part of an archive that decides which dates it can speak for.
@@ -179,7 +182,7 @@ pub fn build(options: &Options, config: &Config) -> Result<Report> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let merged = merge::merge(&sources, config, &options.feed_version, &mut report)?;
+    let merged = merge::merge(&sources, config, options, &mut report)?;
     let mut trips_per_day = BTreeMap::new();
     for day in merged.trips.iter().flat_map(|trip| &trip.days) {
         *trips_per_day.entry(*day).or_default() += 1;

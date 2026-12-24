@@ -114,6 +114,7 @@ struct Bench {
     today: &'static str,
     keep_past_days: u16,
     require_days: u16,
+    osm: Option<PathBuf>,
 }
 
 struct Feed {
@@ -128,10 +129,113 @@ fn bench(today: &'static str) -> Bench {
         today,
         keep_past_days: 0,
         require_days: 1,
+        osm: None,
     }
 }
 
+/// The tags and points (latitude, longitude) of a road or something else.
+type OsmWay<'a> = (&'a [(&'a str, &'a str)], &'a [(f64, f64)]);
+
+/// The tags and members (type, ID and role) of a relation. The types are 0 for nodes and 1 for
+/// ways. Ways, and the points of all ways, are numbered from 1.
+type OsmRelation<'a> = (&'a [(&'a str, &'a str)], &'a [(u64, i64, &'a str)]);
+
+/// An uncompressed `.osm.pbf` file. `stops` are the numbers of points where vehicles stop.
+fn osm_file(ways: &[OsmWay], stops: &[i64], relations: &[OsmRelation]) -> Vec<u8> {
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while value > 127 {
+            bytes.push(value as u8 | 128);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+        bytes
+    }
+    fn number(field: u64, value: u64) -> Vec<u8> {
+        [varint(field << 3), varint(value)].concat()
+    }
+    fn bytes(field: u64, value: &[u8]) -> Vec<u8> {
+        [&varint(field << 3 | 2), &varint(value.len() as u64), value].concat()
+    }
+    let signed = |value: i64| ((value << 1) ^ (value >> 63)) as u64;
+    let block = |kind: &str, content: &[u8]| {
+        let blob = bytes(1, content);
+        let header = [bytes(1, kind.as_bytes()), number(3, blob.len() as u64)].concat();
+        [(header.len() as u32).to_be_bytes().to_vec(), header, blob].concat()
+    };
+    let (mut strings, mut group, mut node) = (vec![String::new()], Vec::new(), 0);
+    let mut text = |text: &str| {
+        strings.push(text.into());
+        varint(strings.len() as u64 - 1)
+    };
+    for (id, (tags, points)) in (1..).zip(ways) {
+        let keys: Vec<u8> = tags.iter().flat_map(|(key, _)| text(key)).collect();
+        let values: Vec<u8> = tags.iter().flat_map(|(_, value)| text(value)).collect();
+        let mut nodes = Vec::new();
+        for (index, (lat, lon)) in points.iter().enumerate() {
+            node += 1;
+            let degrees = |value: f64| signed((value * 1e7).round() as i64);
+            let place = [number(8, degrees(*lat)), number(9, degrees(*lon))].concat();
+            let mut content = [number(1, signed(node)), place].concat();
+            if stops.contains(&node) {
+                content.extend(bytes(2, &text("public_transport")));
+                content.extend(bytes(3, &text("stop_position")));
+            }
+            group.extend(bytes(1, &content));
+            // Each node is given as the difference to the one before.
+            nodes.extend(varint(signed(if index == 0 { node } else { 1 })));
+        }
+        let way = [
+            number(1, id),
+            bytes(2, &keys),
+            bytes(3, &values),
+            bytes(8, &nodes),
+        ];
+        group.extend(bytes(3, &way.concat()));
+    }
+    for (id, (tags, members)) in (1..).zip(relations) {
+        let keys: Vec<u8> = tags.iter().flat_map(|(key, _)| text(key)).collect();
+        let values: Vec<u8> = tags.iter().flat_map(|(_, value)| text(value)).collect();
+        let roles: Vec<u8> = members.iter().flat_map(|(_, _, role)| text(role)).collect();
+        let (mut ids, mut before) = (Vec::new(), 0);
+        for (_, member, _) in *members {
+            ids.extend(varint(signed(member - before)));
+            before = *member;
+        }
+        let kinds: Vec<u8> = members.iter().flat_map(|m| varint(m.0)).collect();
+        let relation = [
+            number(1, id),
+            bytes(2, &keys),
+            bytes(3, &values),
+            bytes(8, &roles),
+            bytes(9, &ids),
+            bytes(10, &kinds),
+        ];
+        group.extend(bytes(4, &relation.concat()));
+    }
+    let strings: Vec<u8> = strings
+        .iter()
+        .flat_map(|s| bytes(1, s.as_bytes()))
+        .collect();
+    [
+        block("OSMHeader", &bytes(4, b"OsmSchema-V0.6")),
+        block("OSMData", &[bytes(1, &strings), bytes(2, &group)].concat()),
+    ]
+    .concat()
+}
+
 impl Bench {
+    fn osm(self, ways: &[OsmWay]) -> Self {
+        self.osm_with_stops(ways, &[], &[])
+    }
+
+    fn osm_with_stops(mut self, ways: &[OsmWay], stops: &[i64], routes: &[OsmRelation]) -> Self {
+        let path = self.dir.path().join("area.osm.pbf");
+        fs::write(&path, osm_file(ways, stops, routes)).unwrap();
+        self.osm = Some(path);
+        self
+    }
+
     fn output(&self) -> PathBuf {
         self.dir.path().join("feed.zip")
     }
@@ -158,6 +262,7 @@ impl Bench {
                 today: Day::parse(self.today)?,
                 keep_past_days: self.keep_past_days,
                 require_days: self.require_days,
+                osm: self.osm.clone(),
             },
             &Config::load(&config)?,
         )?;
@@ -1008,4 +1113,212 @@ fn the_independent_checker_tells_good_feeds_from_bad_ones() {
     let (status, output) = check();
     assert_eq!(status, Some(1), "{output}");
     assert!(output.contains("on another line"), "{output}");
+}
+
+#[test]
+fn shapes_follow_the_streets_of_an_openstreetmap_file_if_asked() {
+    let source = archive("schedule_1.zip")
+        .append("routes.txt", "R2,1,2,Kolej,,2\n")
+        .append("trips.txt", "R2,4,rail,,,,S1\nR2,4,rail-only,,,,S2\n")
+        .append(
+            "stop_times.txt",
+            "rail,06:00:00,06:00:00,A,1,,,\nrail,06:05:00,06:05:00,C,2,,,\n\
+             rail-only,07:00:00,07:00:00,A,1,,,\nrail-only,07:05:00,07:05:00,C,2,,,\n",
+        )
+        .append("shapes.txt", "S2,1,50.25,19.00\nS2,2,50.2502,19.02\n")
+        .append("shapes.txt", "S3,1,50.25,19.00\nS3,2,50.2499,19.02\n")
+        .append("trips.txt", "R1,4,bus,,,,S3\n")
+        .append(
+            "stop_times.txt",
+            "bus,08:00:00,08:00:00,A,1,,,\nbus,08:05:00,08:05:00,B,2,,,\nbus,08:10:00,08:10:00,C,3,,,\n",
+        )
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    // The street bends 11 m to the north between the stops.
+    let street = [
+        (50.25, 18.99),
+        (50.25, 19.005),
+        (50.2501, 19.01),
+        (50.25, 19.015),
+        (50.25, 19.03),
+    ];
+    let ways: [OsmWay; 2] = [
+        (&[("highway", "tertiary"), ("name", "Długa")], &street),
+        (&[("building", "yes")], &[(50.25, 19.00), (50.25, 19.02)]),
+    ];
+
+    let plain = bench("2026-12-28")
+        .build(std::slice::from_ref(&source))
+        .unwrap();
+    let bench = bench("2026-12-28").osm(&ways);
+    let feed = bench.build(std::slice::from_ref(&source)).unwrap();
+
+    let shape = |feed: &Feed, trip: &str| {
+        let trips = feed.rows("trips.txt");
+        let id = &trips.iter().find(|row| row["trip_id"] == trip).unwrap()["shape_id"];
+        let points = feed.rows("shapes.txt").into_iter();
+        points
+            .filter(|row| row["shape_id"] == *id)
+            .map(|row| format!("{} {}", row["shape_pt_lat"], row["shape_pt_lon"]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shape(&feed, "bus"),
+        [
+            "50.250000 19.000000",
+            "50.250000 19.005000",
+            "50.250100 19.010000",
+            "50.250000 19.015000",
+            "50.250000 19.020000"
+        ]
+    );
+    // Trains do not run on streets, and a shape that they share with a bus is left alone.
+    for trip in ["rail", "rail-only", "T1"] {
+        assert_eq!(shape(&feed, trip), shape(&plain, trip), "{trip}");
+    }
+    let counts = &feed.report.osm["road"];
+    assert_eq!((counts.shapes, counts.shapes_fully_moved), (1, 1));
+    assert_eq!((counts.kilometres, counts.kilometres_kept), (1, 0));
+    assert_eq!(
+        feed.values("attribution.txt", &["organization_name", "is_producer"]),
+        ["Operator 0", "OpenStreetMap contributors 0"]
+    );
+
+    // Everything but the shapes, and where the stops lie on them, stays the same.
+    let without_shapes = |feed: &Feed| {
+        let mut tables: BTreeMap<String, Vec<Row>> = feed
+            .tables
+            .keys()
+            .map(|t| (t.clone(), feed.rows(t)))
+            .collect();
+        tables.remove("shapes.txt");
+        tables.remove("attribution.txt");
+        for row in tables.values_mut().flatten() {
+            row.remove("shape_dist_traveled");
+        }
+        tables
+    };
+    assert_eq!(without_shapes(&feed), without_shapes(&plain));
+    assert!(plain.report.osm.is_empty());
+
+    // A file of another area is a mistake, and the last good feed stays.
+    let before = fs::read(bench.output()).unwrap();
+    let bench = bench.osm(&[(&[("highway", "tertiary")], &[(52.0, 21.0), (52.0, 21.1)])]);
+    let error = bench.error(&[source]);
+    assert!(
+        error.contains("no roads or tram tracks near the shapes"),
+        "{error}"
+    );
+    assert_eq!(fs::read(bench.output()).unwrap(), before);
+}
+
+#[test]
+fn stops_and_routes_of_openstreetmap_show_which_road_a_bus_takes() {
+    let source = archive("20261228_a.zip")
+        .service("1", DAILY, "20261228", "20261228")
+        .trip("T1", "1", 6, ABC);
+    let street = [
+        (50.25, 18.99),
+        (50.25, 19.005),
+        (50.25, 19.015),
+        (50.25, 19.03),
+    ];
+    // Point 7 is where buses stop on a lane 11 m to the south, next to the platform for B.
+    let lane = [
+        (50.25, 19.005),
+        (50.2499, 19.0055),
+        (50.2499, 19.01),
+        (50.2499, 19.0145),
+        (50.25, 19.015),
+    ];
+    let platform = [(50.24985, 19.0099), (50.24985, 19.0101)];
+    let highway = [("highway", "tertiary")];
+    // Points on two ways have to be the same node, so the lane is one way with the street.
+    let whole: Vec<(f64, f64)> = [&street[..2], &lane[1..4], &street[2..]].concat();
+    let ways: [OsmWay; 3] = [
+        (&highway, &street),
+        (
+            &[("highway", "service"), ("psv", "yes"), ("vehicle", "no")],
+            &whole,
+        ),
+        (
+            &[("public_transport", "platform"), ("gtfs:stop_id", "B")],
+            &platform,
+        ),
+    ];
+    let route: OsmRelation = (
+        &[("type", "route"), ("route", "bus"), ("ref", "1")],
+        &[(0, 8, "stop"), (1, 3, "platform"), (1, 2, "")],
+    );
+    let latitudes = |bench: Bench| {
+        let feed = bench.build(std::slice::from_ref(&source)).unwrap();
+        let counts = &feed.report.osm["road"];
+        let known = (counts.stops_with_known_place, counts.stops_missed);
+        let mut latitudes = feed.values("shapes.txt", &["shape_pt_lat"]);
+        latitudes.sort();
+        latitudes.dedup();
+        (latitudes, known)
+    };
+    let (path, known) = latitudes(bench("2026-12-28").osm(&ways[..1]));
+    assert_eq!((path, known), (vec!["50.250000".to_owned()], (0, 0)));
+    let (path, known) = latitudes(bench("2026-12-28").osm_with_stops(&ways, &[8], &[route]));
+    assert_eq!(path, ["50.249900", "50.250000"]);
+    assert_eq!(known, (1, 0));
+}
+
+#[test]
+fn a_stop_on_the_other_side_of_the_street_is_served_on_the_way_back() {
+    // The trip drives past B to the turning point and stops there on the way back.
+    let source = archive("20261228_a.zip")
+        .service("1", DAILY, "20261228", "20261228")
+        .table(
+            "shapes.txt",
+            "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\n\
+             S1,1,50.25,19.00\nS1,2,50.25,19.02\nS1,3,50.25,19.00\n",
+        )
+        .trip("T1", "1", 6, &["A", "B"]);
+    let street = [(50.25, 18.99), (50.25, 19.01), (50.25, 19.03)];
+    let platform = [(50.25005, 19.0099), (50.25005, 19.0101)];
+    let ways: [OsmWay; 2] = [
+        (&[("highway", "tertiary")], &street),
+        (
+            &[("public_transport", "platform"), ("gtfs:stop_id", "B")],
+            &platform,
+        ),
+    ];
+    let route: OsmRelation = (
+        &[("type", "route"), ("route", "bus"), ("ref", "1")],
+        &[(0, 2, "stop"), (1, 2, "platform"), (1, 1, "")],
+    );
+    let metres = |bench: Bench| {
+        let feed = bench.build(std::slice::from_ref(&source)).unwrap();
+        let distances = feed.values("stop_times.txt", &["shape_dist_traveled"]);
+        distances.last().unwrap().parse::<f64>().unwrap()
+    };
+    // Without a hint, the first time is as good as the second.
+    assert!((700.0..720.0).contains(&metres(bench("2026-12-28").osm(&ways[..1]))));
+    let known = bench("2026-12-28").osm_with_stops(&ways, &[2], &[route]);
+    assert!((2120.0..2150.0).contains(&metres(known)));
+}
+
+#[test]
+fn a_shape_that_vanishes_on_the_road_is_kept_and_not_counted_as_moved() {
+    // The shape crosses the street at a right angle, so all of it is closest to one point.
+    let source = archive("20261228_a.zip")
+        .service("1", DAILY, "20261228", "20261228")
+        .table(
+            "shapes.txt",
+            "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\n\
+             S1,1,50.24998,19.00\nS1,2,50.25002,19.00\n",
+        )
+        .trip("T1", "1", 6, &["A", "B"]);
+    let ways: [OsmWay; 1] = [(
+        &[("highway", "tertiary")],
+        &[(50.25, 18.99), (50.25, 19.00), (50.25, 19.01)],
+    )];
+    let feed = bench("2026-12-28").osm(&ways).build(&[source]).unwrap();
+    let shape = feed.values("shapes.txt", &["shape_pt_lat"]);
+    assert_eq!(shape, ["50.249980", "50.250020"]);
+    let counts = &feed.report.osm["road"];
+    assert_eq!((counts.shapes, counts.shapes_fully_moved), (1, 0));
 }

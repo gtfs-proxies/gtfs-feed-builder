@@ -8,10 +8,13 @@ use std::collections::HashMap;
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 /// A stop may match any pass of the line that is at most this much further than the nearest.
 const PASS_MARGIN_M: f64 = 50.0;
+/// Passing a stop in the wrong direction is as bad as being this much further away.
+const AGAINST_M: f64 = 50.0;
 /// Source distances are rounded and measured differently; ignore smaller mismatches.
 const HINT_SLACK_M: f64 = 150.0;
 
-type Xy = [f64; 2];
+/// Metres east and north on a `Plane`.
+pub type Xy = [f64; 2];
 
 /// Latitude and longitude in degrees.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +24,14 @@ impl LatLon {
     /// Rounded to the six decimals that are written to the feed.
     fn rounded(self) -> (i64, i64) {
         ((self.0 * 1e6).round() as i64, (self.1 * 1e6).round() as i64)
+    }
+
+    /// The point at a fraction of the way to another one nearby.
+    pub fn towards(self, other: Self, fraction: f64) -> Self {
+        Self(
+            self.0 + (other.0 - self.0) * fraction,
+            self.1 + (other.1 - self.1) * fraction,
+        )
     }
 
     pub fn metres_to(self, other: Self) -> f64 {
@@ -53,13 +64,13 @@ impl Plane {
     }
 }
 
-fn distance(a: Xy, b: Xy) -> f64 {
+pub fn distance(a: Xy, b: Xy) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// The closest point of segment `a`-`b` to `p`, as distance and fraction of the segment.
 /// Fractions below `from` are not considered.
-fn nearest(p: Xy, a: Xy, b: Xy, from: f64) -> (f64, f64) {
+pub fn nearest(p: Xy, a: Xy, b: Xy, from: f64) -> (f64, f64) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let length2 = dx * dx + dy * dy;
     let t = if length2 > 0.0 {
@@ -198,6 +209,8 @@ struct Pass {
     gap: f64,
     /// Metres along the line.
     at: f64,
+    /// The direction of the line, of any length.
+    heading: Xy,
 }
 
 /// All places where the line passes close to a stop: the points where walking on in
@@ -223,9 +236,11 @@ fn passes(line: &Line, stop: Xy) -> Vec<Pass> {
                 line.along[i] as f64 / 100.0,
                 line.along[i + 1] as f64 / 100.0,
             );
+            let (a, b) = (line.xy[i], line.xy[i + 1]);
             passes.push(Pass {
                 gap,
                 at: from + t * (to - from),
+                heading: [b[0] - a[0], b[1] - a[1]],
             });
         }
     }
@@ -234,7 +249,15 @@ fn passes(line: &Line, stop: Xy) -> Vec<Pass> {
 
 /// Place stops along a line in travel order. `hints` are the source's own distances in
 /// metres; only the differences between them are used, to choose between passes of a loop.
-pub fn place(line: &Line, stops: &[Xy], hints: &[Option<f64>]) -> Placement {
+/// `against` tells whether a stop is only served in the opposite of a direction. Passes in
+/// such a direction are avoided if another one is at most `detour` metres further away.
+pub fn place(
+    line: &Line,
+    stops: &[Xy],
+    hints: &[Option<f64>],
+    against: impl Fn(usize, Xy) -> bool,
+    detour: f64,
+) -> Placement {
     // The cheapest way to reach each pass of the current stop, and where it came from.
     let mut table: Vec<Vec<(f64, usize)>> = Vec::with_capacity(stops.len());
     let candidates: Vec<Vec<Pass>> = stops.iter().map(|stop| passes(line, *stop)).collect();
@@ -244,10 +267,19 @@ pub fn place(line: &Line, stops: &[Xy], hints: &[Option<f64>]) -> Placement {
             (Some(before), Some(now)) => Some(now - before),
             _ => None,
         };
+        // How close the line comes to the stop in a direction in which it can be served.
+        let served = options
+            .iter()
+            .filter(|pass| !against(i, pass.heading))
+            .map(|pass| pass.gap)
+            .fold(f64::INFINITY, f64::min);
         let row = options
             .iter()
             .map(|pass| {
-                let own = ((pass.gap - nearest_gap) / 10.0).powi(2);
+                let mut own = ((pass.gap - nearest_gap) / 10.0).powi(2);
+                if served <= pass.gap + detour && against(i, pass.heading) {
+                    own += (AGAINST_M / 10.0).powi(2);
+                }
                 let Some(previous) = i.checked_sub(1) else {
                     return (own, 0);
                 };
@@ -331,7 +363,7 @@ mod tests {
             .iter()
             .map(|(x, y)| Plane::at(LAT).project(at(*x, *y)))
             .collect();
-        let placed = place(line, &xy, hints).along;
+        let placed = place(line, &xy, hints, |_, _| false, 0.0).along;
         placed
             .iter()
             .map(|cm| (*cm as f64 / 100.0).round())
@@ -350,7 +382,7 @@ mod tests {
     fn a_stop_that_does_not_fit_the_travel_order_is_reported() {
         let l = line(&[(0.0, 0.0), (1000.0, 0.0)]);
         let xy = [(800.0, 3.0), (200.0, 3.0)].map(|(x, y)| Plane::at(LAT).project(at(x, y)));
-        let placed = place(&l, &xy, &[None; 2]);
+        let placed = place(&l, &xy, &[None; 2], |_, _| false, 0.0);
         assert!(placed.along[0] < placed.along[1]);
         assert!(
             (600.0..610.0).contains(&placed.worst_gap),
@@ -436,13 +468,25 @@ mod tests {
     }
 
     #[test]
+    fn the_direction_decides_between_passes_that_are_about_as_close() {
+        // Out and back, with the way back 8 m (or 30 m) further north.
+        for (width, expected) in [(8.0, 1608.0), (30.0, 400.0)] {
+            let l = line(&[(0.0, 0.0), (1000.0, 0.0), (1000.0, width), (0.0, width)]);
+            let stop = [Plane::at(LAT).project(at(400.0, 1.0))];
+            let eastbound = |_, heading: Xy| heading[0] > 0.0;
+            let placed = place(&l, &stop, &[None], eastbound, 10.0).along;
+            assert_eq!((placed[0] as f64 / 100.0).round(), expected);
+        }
+    }
+
+    #[test]
     fn positions_strictly_increase_and_stay_on_the_line() {
         let l = line(&[(0.0, 0.0), (100.0, 0.0)]);
         let xy: Vec<Xy> = [(100.0, 0.0), (100.0, 0.0), (99.0, 0.0), (100.0, 0.0)]
             .iter()
             .map(|(x, y)| Plane::at(LAT).project(at(*x, *y)))
             .collect();
-        let placed = place(&l, &xy, &[None; 4]).along;
+        let placed = place(&l, &xy, &[None; 4], |_, _| false, 0.0).along;
         assert!(placed.windows(2).all(|w| w[0] < w[1]), "{placed:?}");
         assert!(*placed.last().unwrap() <= l.length());
     }

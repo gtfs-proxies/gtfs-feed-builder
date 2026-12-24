@@ -64,6 +64,43 @@ deleted.
 
 The same archives and options always give the same bytes.
 
+## Shapes from OpenStreetMap
+
+With `--osm FILE`, shapes follow the roads and tram tracks of an OpenStreetMap extract, such
+as one from [Geofabrik](https://download.geofabrik.de/europe/poland.html):
+
+```
+curl -LO https://download.geofabrik.de/europe/poland/slaskie-latest.osm.pbf
+gtfs-feed-builder --osm slaskie-latest.osm.pbf --config feed.toml --output feed.zip original/*.zip
+```
+
+- The path of every bus, trolleybus and tram shape is the connected way through the network,
+  in the permitted direction, that fits best to the shape from start to end. The source's
+  shape decides where a vehicle goes; OpenStreetMap only decides where exactly the road is.
+- Shapes are often too rough to tell a road from the one next to it. These hints decide:
+  - **Stops.** The path passes the `stop_position` on the road that belongs to a stop. It is
+    found by `gtfs:stop_id`, which has to match the feed's `stop_id`, either on the position
+    itself or on the platform that a route lists after it. An ID more than 100 m away from the
+    stop is ignored. Stops without a known position are served from the nearest road.
+  - **Doors.** They are on the right, so a stop belongs to the road and direction that have
+    it on their right side. Where a line passes a stop twice, this also decides which time it
+    stops there.
+  - **Routes.** Roads on a route relation of the same line are preferred, then roads on any
+    route and those that only buses may use. A shape that clearly runs elsewhere still wins,
+    because routes can be out of date.
+  - **Turns.** Turning on the spot, detours through side streets and turns that are forbidden
+    for buses are avoided.
+- Where no road is within about 20 m, or no track within about 45 m, the source's line is
+  kept. The report counts these kilometres as `kilometres_kept`, and as `stops_missed` how
+  many of the known stop positions a shape does not pass.
+- Other kinds of vehicles, and shapes that several kinds share, are left alone. Trips, times
+  and stops never change; the distances of stops along the shape are computed again.
+- The extract has to cover the whole feed. Outside of it, shapes are kept as they are.
+
+The shapes are then data from OpenStreetMap, under the
+[ODbL](https://www.openstreetmap.org/copyright). The build adds "OpenStreetMap contributors"
+to `attribution.txt`. Whoever publishes the feed has to offer its shapes under the same licence.
+
 ## Configuration
 
 Rules for one feed live in a `feed.toml`, kept in the repository that publishes the feed.

@@ -7,16 +7,19 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use csv::StringRecord;
 use rayon::prelude::*;
 
+use crate::Options;
 use crate::archive::Table;
 use crate::calendar::{self, Day, Days, WEEKDAYS};
 use crate::config::Config;
-use crate::report::Report;
-use crate::shapes::{self, LatLon, Line, Plane};
+use crate::osm::{self, Kind, Network};
+use crate::report::{OsmCounts, Report};
+use crate::shapes::{self, LatLon, Line, Plane, Xy};
 use crate::text::{clean, route_names};
 use crate::write::{Output, Rows};
 
@@ -32,9 +35,17 @@ const GENERATED: [&str; 7] = [
 ];
 /// Stops further than this from their trip's shape are counted in the report.
 const FAR_FROM_SHAPE_M: f64 = 100.0;
+/// On the road, the direction in which a stop is served decides between two passes of the line
+/// if one is at most this much further away than the other.
+const AS_CLOSE_M: f64 = 10.0;
 /// Stops whose positions in two sources are further apart than this are reported.
 const MOVED_STOP_M: f64 = 100.0;
 const TRIPS_PER_TASK: usize = 1024;
+/// The licence of OpenStreetMap asks to name it.
+const OSM_ATTRIBUTION: [&str; 2] = [
+    "OpenStreetMap contributors",
+    "https://www.openstreetmap.org/copyright",
+];
 
 /// An archive that was chosen for at least one date.
 pub struct Source {
@@ -125,6 +136,8 @@ struct Routes {
     /// For each source, the output IDs of the routes that had to be renamed.
     renamed: Vec<HashMap<String, String>>,
     ids: HashSet<String>,
+    /// The number (or name) and `route_type` of each route, by output ID.
+    lines: HashMap<String, (String, String)>,
 }
 
 impl Routes {
@@ -191,7 +204,13 @@ fn read_routes(sources: &[Source], report: &mut Report) -> Result<Routes> {
         renamed.push(names);
     }
     report.routes_with_several_versions = versions.values().filter(|v| v.len() > 1).count();
-    Ok(Routes { renamed, ids })
+    let lines = versions.into_values().flatten();
+    let lines = lines.map(|(line, name)| (name, line)).collect();
+    Ok(Routes {
+        renamed,
+        ids,
+        lines,
+    })
 }
 
 /// Read all stops, newest source first, and decide which ones to leave out.
@@ -576,7 +595,9 @@ fn geometry(
     sources: &[Source],
     trips: &[Trip],
     stops: &Stops,
+    routes: &Routes,
     config: &Config,
+    osm: Option<&Path>,
     report: &mut Report,
 ) -> Result<Geometry> {
     // One entry per distinct shape, taken from the newest source that has it.
@@ -634,7 +655,7 @@ fn geometry(
             report.shapes.without_length += 1;
         }
     }
-    let (names, lines): (Vec<String>, Vec<Line>) = lines.into_iter().unzip();
+    let (names, mut lines): (Vec<String>, Vec<Line>) = lines.into_iter().unzip();
     let shared = shapes::share(&lines, tolerance);
 
     // Many trips have the same stops on the same line; place each combination once.
@@ -650,8 +671,7 @@ fn geometry(
             ))
         })
         .collect::<Result<_>>()?;
-    type Pattern = (usize, Vec<(usize, Option<i64>)>);
-    let patterns: Vec<Option<Pattern>> = trips
+    let mut patterns: Vec<Option<Pattern>> = trips
         .par_iter()
         .map(|trip| {
             let Some(line) = trip.found.shape.as_ref().and_then(|s| position.get(s)) else {
@@ -680,6 +700,23 @@ fn geometry(
             Ok(located.then_some((shared[*line], calls)))
         })
         .collect::<Result<_>>()?;
+    let mut moved = Moved::default();
+    if let Some(path) = osm {
+        let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
+        for (trip, pattern) in trips.iter().zip(&patterns) {
+            let Some(pattern) = pattern else { continue };
+            let (name, kind) = &routes.lines[&trip.found.route];
+            let line = uses.entry(pattern.0).or_default();
+            line.kinds.insert(Kind::of(kind));
+            line.names.insert(name);
+            line.patterns.insert(pattern);
+        }
+        moved = follow_osm(path, &mut lines, &uses, stops, plane, tolerance, report)?;
+        let again = shapes::share(&lines, tolerance);
+        for pattern in patterns.iter_mut().flatten() {
+            pattern.0 = again[pattern.0];
+        }
+    }
     let mut index: HashMap<&Pattern, usize> = HashMap::new();
     let mut distinct: Vec<&Pattern> = Vec::new();
     let trips: Vec<Option<(usize, usize)>> = patterns
@@ -696,16 +733,10 @@ fn geometry(
     let placed: Vec<shapes::Placement> = distinct
         .par_iter()
         .map(|(line, calls)| {
-            let xy: Vec<_> = calls
-                .iter()
-                .filter_map(|(stop, _)| stops.list[*stop].position)
-                .map(|position| plane.project(position))
-                .collect();
-            let hints: Vec<_> = calls
-                .iter()
-                .map(|(_, hint)| hint.map(|h| h as f64))
-                .collect();
-            shapes::place(&lines[*line], &xy, &hints)
+            let position = |stop: usize| stops.list[stop].position.map(|p| plane.project(p));
+            let network = moved.network(*line);
+            let against = |stop, heading| network.is_some_and(|n| n.is_against(stop, heading));
+            place(&lines[*line], calls, position, against, AS_CLOSE_M)
         })
         .collect();
     report.stop_patterns = placed.len();
@@ -737,6 +768,127 @@ fn geometry(
             .collect(),
         placements: placed.into_iter().map(|p| p.along).collect(),
     })
+}
+
+/// A line, and the stops of a trip on it with the source's own distances in metres.
+type Pattern = (usize, Vec<(usize, Option<i64>)>);
+
+fn place(
+    line: &Line,
+    calls: &[(usize, Option<i64>)],
+    position: impl Fn(usize) -> Option<Xy>,
+    against: impl Fn(usize, Xy) -> bool,
+    detour: f64,
+) -> shapes::Placement {
+    let xy: Vec<Xy> = calls
+        .iter()
+        .filter_map(|(stop, _)| position(*stop))
+        .collect();
+    let hints: Vec<_> = calls
+        .iter()
+        .map(|(_, hint)| hint.map(|h| h as f64))
+        .collect();
+    let against = |call: usize, heading| against(calls[call].0, heading);
+    shapes::place(line, &xy, &hints, against, detour)
+}
+
+/// The trips on a line.
+#[derive(Default)]
+struct Use<'a> {
+    kinds: BTreeSet<Option<Kind>>,
+    names: BTreeSet<&'a str>,
+    patterns: BTreeSet<&'a Pattern>,
+}
+
+/// The lines that were moved, and the networks that they were moved onto.
+#[derive(Default)]
+struct Moved {
+    networks: HashMap<Kind, Network>,
+    kinds: HashMap<usize, Kind>,
+}
+
+impl Moved {
+    fn network(&self, line: usize) -> Option<&Network> {
+        self.networks.get(self.kinds.get(&line)?)
+    }
+}
+
+/// Move lines onto the roads or tracks of an OpenStreetMap extract. Lines used by several
+/// kinds of vehicles, or by ones that run on neither, stay as they are.
+fn follow_osm(
+    path: &Path,
+    lines: &mut [Line],
+    uses: &BTreeMap<usize, Use>,
+    stops: &Stops,
+    plane: Plane,
+    tolerance: f64,
+    report: &mut Report,
+) -> Result<Moved> {
+    let wanted: Vec<(usize, Kind, &Use)> = uses
+        .iter()
+        .filter(|(_, line)| line.kinds.len() == 1)
+        .filter_map(|(index, line)| Some((*index, (*line.kinds.first()?)?, line)))
+        .collect();
+    if wanted.is_empty() {
+        let warning = "no shapes of buses or trams that could be moved onto OpenStreetMap";
+        report.warnings.push(warning.into());
+        return Ok(Moved::default());
+    }
+    let shapes: Vec<&Line> = wanted.iter().map(|(line, ..)| &lines[*line]).collect();
+    let mut places = vec![("", LatLon(0.0, 0.0)); stops.list.len()];
+    for (id, index) in &stops.index {
+        if let Some(position) = stops.list[*index].position {
+            places[*index] = (id, position);
+        }
+    }
+    let networks = osm::load(path, plane, &shapes, &places)?;
+    let followed: Vec<_> = wanted
+        .par_iter()
+        .map(|(index, kind, line)| {
+            let (network, shape) = (&networks[kind], &lines[*index]);
+            let mut calls: BTreeSet<(usize, i64)> = BTreeSet::new();
+            for (_, stops) in &line.patterns {
+                let position = |stop| Some(network.stop(stop));
+                let against = |stop, heading| network.is_against(stop, heading);
+                let placed = place(shape, stops, position, against, f64::INFINITY);
+                calls.extend(stops.iter().map(|(stop, _)| *stop).zip(placed.along));
+            }
+            let calls: Vec<_> = calls.into_iter().collect();
+            let names: Vec<&str> = line.names.iter().copied().collect();
+            let followed = network.follow(shape, &calls, &names, plane);
+            (Line::new(&followed.points, plane, tolerance), followed)
+        })
+        .collect();
+    let mut kinds = HashMap::new();
+    let mut metres: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((index, kind, _), (line, mut followed)) in wanted.into_iter().zip(followed) {
+        let name = match kind {
+            Kind::Road => "road",
+            Kind::Tram => "tram",
+        };
+        if let Some(line) = line {
+            lines[index] = line;
+            kinds.insert(index, kind);
+        } else {
+            // Nothing is left of it on the network, so the shape stays as it is.
+            followed.off_m += std::mem::take(&mut followed.on_m);
+            followed.missed_stops = followed.exact_stops;
+        }
+        let (on, off) = (followed.on_m, followed.off_m);
+        let counts: &mut OsmCounts = report.osm.entry(name).or_default();
+        counts.shapes += 1;
+        counts.shapes_fully_moved += usize::from(off == 0.0);
+        counts.stops_with_known_place += followed.exact_stops;
+        counts.stops_missed += followed.missed_stops;
+        let sums = metres.entry(name).or_default();
+        *sums = (sums.0 + on + off, sums.1 + off);
+    }
+    for (name, (all, kept)) in metres {
+        let counts = report.osm.entry(name).or_default();
+        counts.kilometres = (all / 1000.0).round() as u64;
+        counts.kilometres_kept = (kept / 1000.0).round() as u64;
+    }
+    Ok(Moved { networks, kinds })
 }
 
 fn sequence_of(row: &StringRecord, column: usize) -> Result<u32> {
@@ -992,7 +1144,7 @@ fn write_feed_info(
     Output::new("feed_info.txt", &columns, vec![rows])
 }
 
-fn write_attribution(config: &Config) -> Result<Output> {
+fn write_attribution(config: &Config, osm: bool) -> Result<Output> {
     let mut rows = Rows::default();
     let flag = |on| if on { "1" } else { "0" };
     for a in &config.attribution {
@@ -1003,6 +1155,10 @@ fn write_attribution(config: &Config) -> Result<Output> {
             flag(a.operator),
             flag(a.authority),
         ])?;
+    }
+    if osm {
+        let [name, url] = OSM_ATTRIBUTION;
+        rows.push([name, url, "0", "0", "0"])?;
     }
     let columns = [
         "organization_name",
@@ -1194,7 +1350,7 @@ fn copy_keyed_table(
 pub fn merge(
     sources: &[Source],
     config: &Config,
-    version: &str,
+    options: &Options,
     report: &mut Report,
 ) -> Result<Merged> {
     let stops = read_stops(sources, config)?;
@@ -1275,11 +1431,23 @@ pub fn merge(
         *trips_per_day.entry(*day).or_default() += 1;
     }
 
-    let geometry = geometry(sources, &trips, &stops, config, report)?;
+    let geometry = geometry(
+        sources,
+        &trips,
+        &stops,
+        &routes,
+        config,
+        options.osm.as_deref(),
+        report,
+    )?;
     let mut tables = write_calendar(&services)?;
-    tables.push(write_feed_info(config, version, &trips_per_day)?);
-    if !config.attribution.is_empty() {
-        tables.push(write_attribution(config)?);
+    tables.push(write_feed_info(
+        config,
+        &options.feed_version,
+        &trips_per_day,
+    )?);
+    if !config.attribution.is_empty() || options.osm.is_some() {
+        tables.push(write_attribution(config, options.osm.is_some())?);
     }
     let (trip_table, stop_times) = rayon::join(
         || write_trips(sources, config, &trips, &services, &geometry),

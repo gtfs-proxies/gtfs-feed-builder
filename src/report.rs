@@ -22,6 +22,9 @@ pub struct Report {
     /// Stops whose position differs between archives, with the distance in metres.
     pub moved_stops: BTreeMap<String, u32>,
     pub shapes: ShapeCounts,
+    /// How shapes were moved onto OpenStreetMap, if that was asked for.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub osm: BTreeMap<&'static str, OsmCounts>,
     pub stop_patterns: usize,
     pub stop_patterns_far_from_shape: usize,
     /// Rows about stops, routes or services that are not in the feed.
@@ -52,4 +55,19 @@ pub struct ShapeCounts {
     pub without_length: usize,
     pub written: usize,
     pub written_points: usize,
+}
+
+/// Shapes of one kind of vehicle that were compared with OpenStreetMap.
+#[derive(Debug, Default, Serialize)]
+pub struct OsmCounts {
+    pub shapes: usize,
+    /// Shapes that follow roads or tracks from start to end.
+    pub shapes_fully_moved: usize,
+    pub kilometres: u64,
+    /// Kilometres without a suitable road or track nearby, where the source's line was kept.
+    pub kilometres_kept: u64,
+    /// Calls at stops whose place on the road or track is in the map, counted once per shape.
+    pub stops_with_known_place: usize,
+    /// Those that the shape does not pass at that place.
+    pub stops_missed: usize,
 }
