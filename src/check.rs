@@ -21,6 +21,34 @@ pub fn require_service(trips_per_day: &BTreeMap<Day, usize>, today: Day, days: u
     Ok(())
 }
 
+/// Fail if a date has less than a third of the trips that some archive lists for it: an
+/// incomplete archive was chosen, or trips were lost on the way. In a normal batch, the
+/// quietest holiday has about 40% of the trips of the busiest day.
+pub fn require_full_days(
+    trips_per_day: &BTreeMap<Day, usize>,
+    listed: &BTreeMap<Day, (usize, String)>,
+) -> Result<()> {
+    let thin: Vec<String> = listed
+        .iter()
+        .filter_map(|(day, (most, archive))| {
+            let trips = trips_per_day.get(day).copied().unwrap_or(0);
+            let plural = if trips == 1 { "" } else { "s" };
+            (trips * 3 < *most).then(|| {
+                format!(
+                    "{} has {trips} trip{plural}, {archive} has {most}",
+                    day.iso()
+                )
+            })
+        })
+        .collect();
+    ensure!(
+        thin.is_empty(),
+        "too few trips: {}; leave out the archive that is wrong",
+        thin.join("; ")
+    );
+    Ok(())
+}
+
 pub struct BlockTrip<'a> {
     pub block: &'a str,
     pub days: &'a Days,

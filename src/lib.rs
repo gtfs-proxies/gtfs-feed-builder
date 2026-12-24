@@ -10,6 +10,7 @@ mod shapes;
 mod text;
 mod write;
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -37,7 +38,10 @@ pub struct Options {
 struct Candidate {
     path: PathBuf,
     name: String,
-    services: std::collections::BTreeMap<String, Days>,
+    services: BTreeMap<String, Days>,
+    trips_per_service: HashMap<String, usize>,
+    /// Trips whose service is not in the calendar, so that they have no dates.
+    unknown_service: usize,
 }
 
 fn read_candidate(path: PathBuf) -> Result<Candidate> {
@@ -52,18 +56,26 @@ fn read_candidate(path: PathBuf) -> Result<Candidate> {
         .get("trips.txt")
         .context("missing trips.txt")
         .with_context(context)?;
-    let mut in_use = std::collections::HashSet::new();
+    let mut trips_per_service: HashMap<String, usize> = HashMap::new();
     let service = trips.require("service_id").with_context(context)?;
     trips
         .for_each(|_, row| {
             let id = text::clean(&row[service]);
-            if !in_use.contains(&*id) {
-                in_use.insert(id.into_owned());
+            match trips_per_service.get_mut(&*id) {
+                Some(trips) => *trips += 1,
+                None => {
+                    trips_per_service.insert(id.into_owned(), 1);
+                }
             }
             Ok(())
         })
         .with_context(context)?;
-    services.retain(|id, _| in_use.contains(id));
+    let unknown_service = trips_per_service
+        .iter()
+        .filter(|(id, _)| !services.contains_key(*id))
+        .map(|(_, trips)| trips)
+        .sum();
+    services.retain(|id, _| trips_per_service.contains_key(id));
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -73,7 +85,28 @@ fn read_candidate(path: PathBuf) -> Result<Candidate> {
         path,
         name,
         services,
+        trips_per_service,
+        unknown_service,
     })
+}
+
+/// For every date from `from` on, the most trips that any archive lists, and its name.
+fn most_trips(candidates: &[Candidate], from: Day) -> BTreeMap<Day, (usize, String)> {
+    let mut most: BTreeMap<Day, (usize, String)> = BTreeMap::new();
+    for candidate in candidates {
+        let mut trips_per_day: BTreeMap<Day, usize> = BTreeMap::new();
+        for (service, days) in &candidate.services {
+            for day in days.range(from..) {
+                *trips_per_day.entry(*day).or_default() += candidate.trips_per_service[service];
+            }
+        }
+        for (day, trips) in trips_per_day {
+            if most.get(&day).is_none_or(|(most, _)| trips > *most) {
+                most.insert(day, (trips, candidate.name.clone()));
+            }
+        }
+    }
+    most
 }
 
 /// Build the feed and write it to `options.output`. Nothing is written on failure.
@@ -99,6 +132,7 @@ pub fn build(options: &Options, config: &Config) -> Result<Report> {
         .collect();
     let from = Day(options.today.0 - i32::from(options.keep_past_days));
     let chosen = calendar::choose_archives(&covered, from);
+    let listed = most_trips(&candidates, from);
 
     let mut report = Report {
         feed_version: options.feed_version.clone(),
@@ -115,8 +149,15 @@ pub fn build(options: &Options, config: &Config) -> Result<Report> {
             report.unused_archives.push(candidate.name);
             continue;
         }
+        if candidate.unknown_service > 0 {
+            report.dropped_trips.unknown_service += candidate.unknown_service;
+            report.warnings.push(format!(
+                "{}: trips left out because their service is not in the calendar: {}",
+                candidate.name, candidate.unknown_service
+            ));
+        }
         report.archives.push(ArchiveUse {
-            name: candidate.name,
+            name: candidate.name.clone(),
             days: days.iter().map(|day| day.iso()).collect(),
         });
         let services = candidate
@@ -125,12 +166,13 @@ pub fn build(options: &Options, config: &Config) -> Result<Report> {
             .map(|(id, own)| (id, own.intersection(&days).copied().collect::<Days>()))
             .filter(|(_, own)| !own.is_empty())
             .collect();
-        selected.push((candidate.path, services));
+        selected.push((candidate.name, candidate.path, services));
     }
     let sources = selected
         .into_par_iter()
-        .map(|(path, days)| {
+        .map(|(name, path, days)| {
             Ok(Source {
+                name,
                 tables: archive::read_tables(&path, |_| true)?,
                 days,
             })
@@ -138,11 +180,12 @@ pub fn build(options: &Options, config: &Config) -> Result<Report> {
         .collect::<Result<Vec<_>>>()?;
 
     let merged = merge::merge(&sources, config, &options.feed_version, &mut report)?;
-    let mut trips_per_day = std::collections::BTreeMap::new();
+    let mut trips_per_day = BTreeMap::new();
     for day in merged.trips.iter().flat_map(|trip| &trip.days) {
         *trips_per_day.entry(*day).or_default() += 1;
     }
     check::require_service(&trips_per_day, options.today, options.require_days)?;
+    check::require_full_days(&trips_per_day, &listed)?;
     let blocks: Vec<check::BlockTrip> = merged
         .trips
         .iter()

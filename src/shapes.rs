@@ -23,7 +23,7 @@ impl LatLon {
         ((self.0 * 1e6).round() as i64, (self.1 * 1e6).round() as i64)
     }
 
-    fn metres_to(self, other: Self) -> f64 {
+    pub fn metres_to(self, other: Self) -> f64 {
         let (lat1, lat2) = (self.0.to_radians(), other.0.to_radians());
         let half_lat = (lat2 - lat1) / 2.0;
         let half_lon = (other.1 - self.1).to_radians() / 2.0;

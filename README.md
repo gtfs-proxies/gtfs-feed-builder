@@ -19,9 +19,13 @@ gtfs-feed-builder --config feed.toml --output feed.zip \
 `--help` lists all options. Releases contain a static binary for x86-64 Linux and its
 SHA-256 checksum.
 
-The build fails, and leaves an existing output file alone, if any of the next
-`--require-days` dates has no trips, if an archive has malformed rows, or if a trip calls at
-an unknown stop.
+The build fails, and leaves an existing output file alone, if:
+
+- any of the next `--require-days` dates has no trips;
+- a date has less than a third of the trips that some archive lists for it, which means that
+  the newest archive is incomplete. Leave out the archive that is wrong to build anyway;
+- an archive has malformed rows;
+- a trip calls at an unknown stop, repeats a `stop_sequence`, or goes back in time.
 
 ## How archives are merged
 
@@ -33,10 +37,17 @@ an unknown stop.
 3. **Services are named last.** A service with one set of dates keeps its ID. Otherwise each
    set gets its own service, named after its first date: `4_20261228`. Every service has
    exactly one row in `calendar.txt`.
-4. **The same ID with different content is kept twice.** The newest trip or shape keeps the
-   ID, older versions become `ID~2`, `ID~3`.
+4. **The same ID with different content is kept twice.** The newest trip, shape or route keeps
+   the ID, older versions become `ID~2`, `ID~3`. Trips differ if their route, service, stops,
+   times, headsigns or block do. Routes differ if their number or type does, but not if only
+   the long name or description does.
 5. **For other tables, the newest row wins.** Rows about trips, stops, routes or services that
    are no longer in the feed are left out.
+
+Stops always get their newest position. The report lists those that were more than 100 m away
+in an older archive as `moved_stops`: a stop may have moved, or its ID may have been reused.
+Trips whose service is not in their archive's calendar have no dates. They are left out and
+counted as `unknown_service`.
 
 Archives that decide no date any more are listed in the report as `unused_archives` and can be
 deleted.

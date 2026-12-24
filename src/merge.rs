@@ -32,10 +32,13 @@ const GENERATED: [&str; 7] = [
 ];
 /// Stops further than this from their trip's shape are counted in the report.
 const FAR_FROM_SHAPE_M: f64 = 100.0;
+/// Stops whose positions in two sources are further apart than this are reported.
+const MOVED_STOP_M: f64 = 100.0;
 const TRIPS_PER_TASK: usize = 1024;
 
 /// An archive that was chosen for at least one date.
 pub struct Source {
+    pub name: String,
     pub tables: BTreeMap<String, Table>,
     /// The dates of each service, limited to the dates this archive was chosen for.
     pub days: BTreeMap<String, Days>,
@@ -47,8 +50,9 @@ struct Found {
     service: String,
     row: Range<usize>,
     stop_rows: Vec<Range<usize>>,
-    /// Identifies what the trip does: its route, service, stops and times.
+    /// Identifies what passengers see: route, service, stops, times, headsigns and block.
     content: u64,
+    /// The route's ID in the output.
     route: String,
     block: String,
     shape: Option<ShapeRef>,
@@ -79,6 +83,8 @@ impl Trip {
 
 struct Stop {
     position: Option<LatLon>,
+    /// Largest distance in metres to the stop's position in an older source.
+    moved: f64,
     parent: String,
 }
 
@@ -114,6 +120,80 @@ fn unique(id: &str, taken: &mut HashSet<String>) -> String {
     name
 }
 
+/// Routes, with a separate ID for every line that an ID stands for.
+struct Routes {
+    /// For each source, the output IDs of the routes that had to be renamed.
+    renamed: Vec<HashMap<String, String>>,
+    ids: HashSet<String>,
+}
+
+impl Routes {
+    fn rename(&self, source: usize, id: &mut Cow<str>) {
+        if let Some(name) = self.renamed[source].get(&**id) {
+            *id = Cow::Owned(name.clone());
+        }
+    }
+}
+
+/// Read all routes, newest source first. A route is the same line as long as its number
+/// and type stay the same; long names and descriptions change with every diversion.
+fn read_routes(sources: &[Source], report: &mut Report) -> Result<Routes> {
+    type Identity = (String, String);
+    let mut found: Vec<Vec<(String, Identity)>> = Vec::new();
+    for source in sources {
+        let table = source
+            .tables
+            .get("routes.txt")
+            .context("missing routes.txt")?;
+        let id = table.require("route_id")?;
+        let short_name = table.column("route_short_name");
+        let long_name = table.column("route_long_name");
+        let kind = table.column("route_type");
+        let mut routes = Vec::new();
+        table.for_each(|_, row| {
+            let mut name = optional(row, short_name);
+            if name.is_empty() {
+                name = optional(row, long_name);
+            }
+            let identity = (name.into_owned(), optional(row, kind).into_owned());
+            routes.push((clean(&row[id]).into_owned(), identity));
+            Ok(())
+        })?;
+        found.push(routes);
+    }
+    let mut ids: HashSet<String> = found.iter().flatten().map(|(id, _)| id.clone()).collect();
+    let mut versions: HashMap<String, Vec<(Identity, String)>> = HashMap::new();
+    let mut renamed = Vec::new();
+    for routes in found {
+        let mut names: HashMap<String, String> = HashMap::new();
+        let mut seen = HashSet::new();
+        for (id, identity) in routes {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let known = versions.entry(id.clone()).or_default();
+            let name = match known.iter().find(|(line, _)| *line == identity) {
+                Some((_, name)) => name.clone(),
+                None => {
+                    let name = if known.is_empty() {
+                        id.clone()
+                    } else {
+                        unique(&id, &mut ids)
+                    };
+                    known.push((identity, name.clone()));
+                    name
+                }
+            };
+            if name != id {
+                names.insert(id, name);
+            }
+        }
+        renamed.push(names);
+    }
+    report.routes_with_several_versions = versions.values().filter(|v| v.len() > 1).count();
+    Ok(Routes { renamed, ids })
+}
+
 /// Read all stops, newest source first, and decide which ones to leave out.
 fn read_stops(sources: &[Source], config: &Config) -> Result<Stops> {
     let mut stops = Stops {
@@ -134,7 +214,18 @@ fn read_stops(sources: &[Source], config: &Config) -> Result<Stops> {
         let parent = table.column("parent_station");
         table.for_each(|_, row| {
             let stop_id = clean(&row[id]).into_owned();
-            if stops.index.contains_key(&stop_id) || stops.dropped.contains(&stop_id) {
+            let number = |column| optional(row, column).parse::<f64>().ok();
+            let position = number(lat)
+                .zip(number(lon))
+                .map(|(lat, lon)| LatLon(lat, lon));
+            if let Some(index) = stops.index.get(&stop_id) {
+                let newest = &mut stops.list[*index];
+                if let (Some(new), Some(old)) = (newest.position, position) {
+                    newest.moved = newest.moved.max(new.metres_to(old));
+                }
+                return Ok(());
+            }
+            if stops.dropped.contains(&stop_id) {
                 return Ok(());
             }
             let (code, name) = (optional(row, code), optional(row, name));
@@ -146,13 +237,10 @@ fn read_stops(sources: &[Source], config: &Config) -> Result<Stops> {
                 stops.dropped.insert(stop_id);
                 return Ok(());
             }
-            let number = |column| optional(row, column).parse::<f64>().ok();
-            let position = number(lat)
-                .zip(number(lon))
-                .map(|(lat, lon)| LatLon(lat, lon));
             stops.index.insert(stop_id, stops.list.len());
             stops.list.push(Stop {
                 position,
+                moved: 0.0,
                 parent: optional(row, parent).into_owned(),
             });
             Ok(())
@@ -178,6 +266,7 @@ fn read_calls(table: &Table, dropped: &HashSet<String>) -> Result<HashMap<String
     let departure = table.require("departure_time")?;
     let pickup = table.column("pickup_type");
     let drop_off = table.column("drop_off_type");
+    let headsign = table.column("stop_headsign");
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut all: Vec<Calls> = Vec::new();
     let mut last: Option<(String, usize)> = None;
@@ -210,7 +299,9 @@ fn read_calls(table: &Table, dropped: &HashSet<String>) -> Result<HashMap<String
             calls.span = Some((start.min(time), end.max(time)));
         }
         (stop, clean(&row[sequence]), arrives, departs).hash(&mut calls.hasher);
-        (optional(row, pickup), optional(row, drop_off)).hash(&mut calls.hasher);
+        [pickup, drop_off, headsign]
+            .map(|column| optional(row, column))
+            .hash(&mut calls.hasher);
         Ok(())
     })?;
     Ok(index
@@ -244,7 +335,13 @@ fn read_shape_contents(table: &Table) -> Result<HashMap<String, u64>> {
 }
 
 /// The trips of one source that run on a date the source was chosen for.
-fn read_trips(source: &Source, dropped: &HashSet<String>) -> Result<Vec<Found>> {
+fn read_trips(
+    sources: &[Source],
+    index: usize,
+    routes: &Routes,
+    dropped: &HashSet<String>,
+) -> Result<Vec<Found>> {
+    let source = &sources[index];
     let table = source
         .tables
         .get("trips.txt")
@@ -267,6 +364,7 @@ fn read_trips(source: &Source, dropped: &HashSet<String>) -> Result<Vec<Found>> 
     let id = table.require("trip_id")?;
     let service = table.require("service_id")?;
     let route = table.require("route_id")?;
+    let headsign = table.column("trip_headsign");
     let block = table.column("block_id");
     let shape = table.column("shape_id");
     let mut seen = HashSet::new();
@@ -282,22 +380,24 @@ fn read_trips(source: &Source, dropped: &HashSet<String>) -> Result<Vec<Found>> 
             return Ok(());
         }
         let calls = calls.remove(&id).unwrap_or_default();
-        let route = clean(&row[route]).into_owned();
+        let mut route = clean(&row[route]);
+        routes.rename(index, &mut route);
+        let (headsign, block) = (optional(row, headsign), optional(row, block));
         let shape_id = optional(row, shape);
         let mut hasher = calls.hasher;
-        (&service, &route).hash(&mut hasher);
+        (&service, &route, headsign, &block).hash(&mut hasher);
         trips.push(Found {
             shape: shapes.get(&*shape_id).map(|content| ShapeRef {
                 id: shape_id.into_owned(),
                 content: *content,
             }),
-            block: optional(row, block).into_owned(),
+            block: block.into_owned(),
             id,
             service,
             row: range,
             stop_rows: calls.rows,
             content: hasher.finish(),
-            route,
+            route: route.into_owned(),
             calls: calls.kept,
             span: calls.span,
         });
@@ -645,6 +745,56 @@ fn sequence_of(row: &StringRecord, column: usize) -> Result<u32> {
         .with_context(|| format!("stop_times.txt: invalid stop_sequence in {row:?}"))
 }
 
+/// Seconds after midnight, or `None` if the time is left open.
+fn time_of(row: &StringRecord, column: usize) -> Result<Option<i32>> {
+    let text = clean(&row[column]);
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let time = seconds(&text).with_context(|| format!("invalid time {text:?}"))?;
+    Ok(Some(time))
+}
+
+/// The stops of a trip. Fails if one is unknown, or if the calls are not in a possible order.
+fn check_calls(source: &Source, trip: &Trip, stops: &Stops) -> Result<Vec<String>> {
+    let table = &source.tables["stop_times.txt"];
+    let stop = table.require("stop_id")?;
+    let sequence = table.require("stop_sequence")?;
+    let arrival = table.require("arrival_time")?;
+    let departure = table.require("departure_time")?;
+    let mut ids = Vec::with_capacity(trip.found.calls);
+    let mut calls = Vec::with_capacity(trip.found.calls);
+    rows_of(table, &trip.found.stop_rows, |row| {
+        let id = clean(&row[stop]);
+        if !stops.dropped.contains(&*id) {
+            ensure!(
+                stops.index.contains_key(&*id),
+                "stop {id} is not in stops.txt"
+            );
+            ids.push(id.into_owned());
+            let times = [time_of(row, arrival)?, time_of(row, departure)?];
+            calls.push((sequence_of(row, sequence)?, times));
+        }
+        Ok(())
+    })?;
+    calls.sort_unstable();
+    let (mut previous, mut now) = (None, i32::MIN);
+    for (sequence, times) in calls {
+        ensure!(
+            previous.replace(sequence) != Some(sequence),
+            "stop_sequence {sequence} appears twice"
+        );
+        for time in times.into_iter().flatten() {
+            ensure!(
+                time >= now,
+                "time goes backwards at stop_sequence {sequence}"
+            );
+            now = time;
+        }
+    }
+    Ok(ids)
+}
+
 fn metres(centimetres: i64) -> String {
     format!("{}.{:02}", centimetres / 100, centimetres % 100)
 }
@@ -679,12 +829,16 @@ fn write_trips(
     let service = layout
         .column("service_id")
         .context("trips.txt: no service_id")?;
+    let route = layout
+        .column("route_id")
+        .context("trips.txt: no route_id")?;
     let shape = layout.column("shape_id");
     let rows = per_trip(trips, |index, trip, rows| {
         let table = &sources[trip.source].tables["trips.txt"];
         table.for_each_in(trip.found.row.clone(), |_, row| {
             let mut fields = layout.fields(trip.source, row);
             fields[id] = Cow::Borrowed(&trip.id);
+            fields[route] = Cow::Borrowed(&trip.found.route);
             let key = (trip.found.service.clone(), trip.days.clone());
             fields[service] = Cow::Borrowed(&services[&key]);
             if let Some(shape) = shape {
@@ -892,6 +1046,7 @@ fn copy_trip_table(
     config: &Config,
     name: &str,
     trips: &[Trip],
+    routes: &Routes,
     present: &Present,
 ) -> Result<Copied> {
     let layout = Layout::new(sources, name, config, &[]);
@@ -913,6 +1068,9 @@ fn copy_trip_table(
         };
         rows_of(&sources[trip.source].tables[name], ranges, |row| {
             let mut fields = layout.fields(trip.source, row);
+            if let Some(route) = references.route {
+                routes.rename(trip.source, &mut fields[route]);
+            }
             if !references.hold(&fields, present) {
                 left_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
@@ -934,6 +1092,7 @@ fn copy_keyed_table(
     config: &Config,
     name: &str,
     services: &HashMap<&str, Vec<&str>>,
+    routes: &Routes,
     present: &Present,
 ) -> Result<Copied> {
     let layout = Layout::new(sources, name, config, &[]);
@@ -973,6 +1132,9 @@ fn copy_keyed_table(
         };
         table.for_each(|_, row| {
             let mut fields = layout.fields(index, row);
+            if let Some(route) = references.route {
+                routes.rename(index, &mut fields[route]);
+            }
             if !seen.insert(
                 key.iter()
                     .map(|c| fields[*c].to_string())
@@ -1036,27 +1198,16 @@ pub fn merge(
     report: &mut Report,
 ) -> Result<Merged> {
     let stops = read_stops(sources, config)?;
-    let found = sources
-        .par_iter()
-        .map(|source| read_trips(source, &stops.dropped))
+    let routes = read_routes(sources, report)?;
+    let found = (0..sources.len())
+        .into_par_iter()
+        .map(|index| read_trips(sources, index, &routes, &stops.dropped))
         .collect::<Result<Vec<_>>>()?;
     let mut trips = combine(sources, found, report);
 
-    let mut routes = HashSet::new();
-    for source in sources {
-        let table = source
-            .tables
-            .get("routes.txt")
-            .context("missing routes.txt")?;
-        let id = table.require("route_id")?;
-        table.for_each(|_, row| {
-            routes.insert(clean(&row[id]).into_owned());
-            Ok(())
-        })?;
-    }
     trips.retain(|trip| {
         let short = trip.found.calls < 2;
-        let lost = !routes.contains(&trip.found.route);
+        let lost = !routes.ids.contains(&trip.found.route);
         report.dropped_trips.fewer_than_two_stops += usize::from(short);
         report.dropped_trips.unknown_route += usize::from(lost && !short);
         !short && !lost
@@ -1066,22 +1217,9 @@ pub fn merge(
     let mut used: HashSet<String> = trips
         .par_iter()
         .map(|trip| {
-            let table = &sources[trip.source].tables["stop_times.txt"];
-            let stop = table.require("stop_id")?;
-            let mut ids = Vec::with_capacity(trip.found.calls);
-            rows_of(table, &trip.found.stop_rows, |row| {
-                let id = clean(&row[stop]);
-                if !stops.dropped.contains(&*id) {
-                    ensure!(
-                        stops.index.contains_key(&*id),
-                        "trip {}: stop {id} is not in stops.txt",
-                        trip.id
-                    );
-                    ids.push(id.into_owned());
-                }
-                Ok(())
-            })?;
-            Ok(ids)
+            let source = &sources[trip.source];
+            check_calls(source, trip, &stops)
+                .with_context(|| format!("{}: trip {}", source.name, trip.found.id))
         })
         .try_fold(
             HashSet::new,
@@ -1102,6 +1240,18 @@ pub fn merge(
                 open.push(parent.clone());
             }
         }
+    }
+    report.moved_stops = used
+        .iter()
+        .filter_map(|id| Some((id, stops.list[*stops.index.get(id)?].moved)))
+        .filter(|(_, moved)| *moved > MOVED_STOP_M)
+        .map(|(id, moved)| (id.clone(), moved.round() as u32))
+        .collect();
+    if !report.moved_stops.is_empty() {
+        report.warnings.push(format!(
+            "stops that moved more than {MOVED_STOP_M} m between archives, now at their newest place: {}",
+            report.moved_stops.len()
+        ));
     }
     let present = Present {
         routes: trips.iter().map(|trip| trip.found.route.clone()).collect(),
@@ -1163,9 +1313,9 @@ pub fn merge(
                 .filter_map(|source| source.tables.get(name))
                 .any(|table| table.column("trip_id").is_some());
             if by_trip {
-                copy_trip_table(sources, config, name, &trips, &present)
+                copy_trip_table(sources, config, name, &trips, &routes, &present)
             } else {
-                copy_keyed_table(sources, config, name, &split, &present)
+                copy_keyed_table(sources, config, name, &split, &routes, &present)
             }
         })
         .collect::<Result<Vec<_>>>()?;

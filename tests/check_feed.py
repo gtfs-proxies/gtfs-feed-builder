@@ -22,6 +22,8 @@ import zipfile
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 CALL = ("arrival_time", "departure_time", "stop_id", "stop_sequence", "pickup_type", "drop_off_type")
+# Text columns, which are cleaned and may be missing.
+CALL_TEXT = ("stop_headsign",)
 
 
 # No-break space, zero-width characters and stray byte order marks.
@@ -59,6 +61,12 @@ def service_dates(archive):
     return services
 
 
+def line(route):
+    """What a passenger knows a route by."""
+    name = clean(route.get("route_short_name", "")) or clean(route["route_long_name"]).lower()
+    return name, route["route_type"]
+
+
 def is_dropped(row, rules):
     code, name = row.get("stop_code", "").strip(), row["stop_name"].strip().lower()
     return any(
@@ -77,9 +85,12 @@ def read_calls(path, dropped):
         header = next(reader)
         trip, stop, sequence = (header.index(c) for c in ("trip_id", "stop_id", "stop_sequence"))
         columns = [header.index(c) for c in CALL]
+        texts = [header.index(c) for c in CALL_TEXT if c in header]
         for row in reader:
             if row[stop] not in dropped:
-                calls[row[trip]].append((int(row[sequence]), *(row[c] for c in columns)))
+                # Leave out empty texts, so that a missing column equals an empty one.
+                text = [clean(row[c]) for c in texts if row[c]]
+                calls[row[trip]].append((int(row[sequence]), *(row[c] for c in columns), *text))
     return {trip: hash(tuple(sorted(c))) for trip, c in calls.items() if len(c) >= 2}
 
 
@@ -88,7 +99,8 @@ def read_archive(job):
     with zipfile.ZipFile(path) as archive:
         services = service_dates(archive)
         trips = {row["trip_id"]: row for row in rows(archive, "trips.txt")}
-    return services, trips, read_calls(path, dropped)
+        lines = {row["route_id"]: line(row) for row in rows(archive, "routes.txt")}
+    return services, trips, read_calls(path, dropped), lines
 
 
 def read_distances(path):
@@ -125,8 +137,11 @@ def read_distances(path):
 
 
 def read_extensions(job):
-    """Per trip, the rows of the tables that belong to trips, apart from stop_times."""
-    path, trips = job
+    """Per trip, the rows of the tables that belong to trips, apart from stop_times.
+
+    For an archive, `names` has the trips to read, with their trip and route ID in the feed.
+    """
+    path, names = job
     found = {}
     with zipfile.ZipFile(path) as archive:
         for name in sorted(archive.namelist()):
@@ -139,16 +154,22 @@ def read_extensions(job):
                     continue
                 trip = header.index("trip_id")
                 stop = header.index("stop_id") if "stop_id" in header else None
+                route = header.index("route_id") if "route_id" in header else None
                 table = defaultdict(list)
                 for row in reader:
-                    if trips is None or row[trip] in trips:
-                        table[row[trip]].append((row[stop] if stop is not None else "", tuple(row)))
+                    if names is not None:
+                        if row[trip] not in names:
+                            continue
+                        row[trip], new_route = names[row[trip]]
+                        if route is not None and clean(row[route]) == original_id(new_route):
+                            row[route] = new_route
+                    table[row[trip]].append((row[stop] if stop is not None else "", tuple(row)))
                 found[name] = table
     return found
 
 
-def original_id(trip):
-    return trip.rpartition("~")[0] or trip
+def original_id(name):
+    return name.rpartition("~")[0] or name
 
 
 def main():
@@ -178,7 +199,7 @@ def main():
             read_archive, [(path, dropped) for path in [*archives, args.feed]], chunksize=1)
 
         chosen = {}
-        for index, (services, trips, _) in enumerate(sources):
+        for index, (services, trips, *_) in enumerate(sources):
             in_use = {row["service_id"] for row in trips.values()}
             for service in in_use & services.keys():
                 for day in services[service]:
@@ -186,7 +207,7 @@ def main():
                         chosen.setdefault(day, index)
 
         problems = Counter()
-        services, trips, calls = built
+        services, trips, calls, lines = built
         running = defaultdict(set)
         for trip, row in trips.items():
             for day in services[row["service_id"]]:
@@ -197,7 +218,7 @@ def main():
             if len(actual) != len(running[day]):
                 problems["trips present twice on one day"] += len(running[day]) - len(actual)
             if day in chosen:
-                source_services, source_trips, source_calls = sources[chosen[day]]
+                source_services, source_trips, source_calls, source_lines = sources[chosen[day]]
                 expected = {
                     trip: row for trip, row in source_trips.items()
                     if day in source_services[row["service_id"]] and trip in source_calls
@@ -210,17 +231,22 @@ def main():
                 owners[name] = min(owners.get(name, len(sources)), chosen[day])
                 if calls.get(name) != source_calls[trip]:
                     problems["trips with different stops or times"] += 1
-                for column in ("route_id", "trip_headsign", "direction_id", "block_id"):
+                route, source_route = trips[name]["route_id"], clean(expected[trip]["route_id"])
+                if original_id(route) != source_route:
+                    problems["trips with a different route_id"] += 1
+                if lines.get(route) != source_lines.get(source_route):
+                    problems["trips on another line"] += 1
+                for column in ("trip_headsign", "direction_id", "block_id"):
                     if trips[name][column] != clean(expected[trip][column]):
                         problems[f"trips with a different {column}"] += 1
             print(f"{day} {day:%a}: {len(actual):6} trips, {len(expected):6} expected"
                   + (f" from {archives[chosen[day]].name}" if day in chosen else ""))
 
-        wanted = [set() for _ in sources]
+        wanted = [{} for _ in sources]
         for name, index in owners.items():
-            wanted[index].add(original_id(name))
+            wanted[index][original_id(name)] = name, trips[name]["route_id"]
         source_extensions = pool.map(
-            read_extensions, [(path, trips) for path, trips in zip(archives, wanted)], chunksize=1)
+            read_extensions, list(zip(archives, wanted)), chunksize=1)
 
         with zipfile.ZipFile(args.feed) as archive:
             stops = {row["stop_id"] for row in rows(archive, "stops.txt")}
@@ -235,11 +261,11 @@ def main():
         for name in sorted({n for tables in source_extensions for n in tables} | built_tables.keys()):
             count = 0
             for trip, index in owners.items():
-                source = source_extensions[index].get(name, {}).get(original_id(trip), [])
+                source = source_extensions[index].get(name, {}).get(trip, [])
                 expected = [tuple(map(clean, row)) for stop, row in source if not stop or stop in stops]
                 actual = [row for _, row in built_tables.get(name, {}).get(trip, [])]
                 count += len(actual)
-                if original_id(trip) == trip and actual != expected:
+                if actual != expected:
                     problems[f"trips with different {name} rows"] += 1
             print(f"{name}: {count} rows compared")
 

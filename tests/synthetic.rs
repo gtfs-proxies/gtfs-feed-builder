@@ -414,6 +414,200 @@ fn a_shape_id_reused_for_another_line_becomes_two_shapes() {
     );
 }
 
+/// Two archives that call different lines R1, with every table that refers to routes.
+fn archives_reusing_a_route_id() -> [Archive; 2] {
+    let routes = "route_id,agency_id,route_short_name,route_long_name,route_desc,route_type\n";
+    [
+        ("schedule_1.zip", "10", "20261228"),
+        ("schedule_2.zip", "99", "20261229"),
+    ]
+    .map(|(name, line, day)| {
+        archive(name)
+            .table("routes.txt", &format!("{routes}R1,1,{line},Linia,,3\n"))
+            .table("routes_ext.txt", &format!("route_id,line\nR1,{line}\n"))
+            .table(
+                "trip_order_ext.txt",
+                "route_id,trip_id,order,stop_id\nR1,T,1,A\n",
+            )
+            .service("4", DAILY, day, day)
+            .trip("T", "4", 6, ABC)
+    })
+}
+
+#[test]
+fn a_route_id_reused_for_another_line_becomes_two_routes() {
+    let mut bench = bench("2026-12-28");
+    bench.config += "[tables]\n\"routes_ext.txt\" = [\"route_id\"]\n";
+
+    let feed = bench.build(&archives_reusing_a_route_id()).unwrap();
+
+    assert_eq!(
+        feed.values("routes.txt", &["route_id", "route_short_name"]),
+        ["R1 99", "R1~2 10"]
+    );
+    assert_eq!(
+        feed.values("routes_ext.txt", &["route_id", "line"]),
+        ["R1 99", "R1~2 10"]
+    );
+    // The same journey on another line is another trip.
+    assert_eq!(
+        feed.values("trips.txt", &["trip_id", "route_id"]),
+        ["T R1", "T~2 R1~2"]
+    );
+    assert_eq!(
+        feed.values("trip_order_ext.txt", &["trip_id", "route_id"]),
+        ["T R1", "T~2 R1~2"]
+    );
+    assert_eq!(
+        feed.dates(),
+        dates(&[("T", &["2026-12-29"]), ("T~2", &["2026-12-28"])])
+    );
+    assert_eq!(feed.report.routes_with_several_versions, 1);
+}
+
+/// Descriptions change with every diversion; that does not make it another line.
+#[test]
+fn a_route_with_a_new_description_stays_one_route() {
+    let routes = "route_id,agency_id,route_short_name,route_long_name,route_desc,route_type\n";
+    let old = archive("schedule_1.zip")
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T", "4", 6, ABC);
+    let new = archive("schedule_2.zip")
+        .table("routes.txt", &format!("{routes}R1,1,1,Objazd,Alfa,3\n"))
+        .service("4", DAILY, "20261229", "20261229")
+        .trip("T", "4", 6, ABC);
+
+    let feed = bench("2026-12-28").build(&[old, new]).unwrap();
+
+    assert_eq!(
+        feed.values("routes.txt", &["route_id", "route_long_name"]),
+        ["R1 Objazd"]
+    );
+    assert_eq!(feed.dates(), dates(&[("T", &["2026-12-28", "2026-12-29"])]));
+}
+
+#[test]
+fn a_trip_with_another_headsign_or_block_on_other_days_becomes_two_trips() {
+    let trips = "route_id,service_id,trip_id,trip_headsign,direction_id,block_id,shape_id\n";
+    let source = |name, day, headsign: &str, block: &str| {
+        let archive = archive(name)
+            .service("4", DAILY, day, day)
+            .trip("H", "4", 6, ABC)
+            .trip("B", "4", 7, ABC)
+            .trip("same", "4", 8, ABC);
+        archive.table(
+            "trips.txt",
+            &format!(
+                "{trips}R1,4,H,{headsign},0,1,S1\nR1,4,B,Gamma,0,{block},S1\n\
+                 R1,4,same,Gamma,0,1,S1\n"
+            ),
+        )
+    };
+    let old = source("schedule_1.zip", "20261228", "Gamma", "1");
+    let new = source("schedule_2.zip", "20261229", "Zajezdnia", "2");
+
+    let feed = bench("2026-12-28").build(&[old, new]).unwrap();
+
+    assert_eq!(
+        feed.values("trips.txt", &["trip_id", "trip_headsign", "block_id"]),
+        [
+            "B Gamma 2",
+            "B~2 Gamma 1",
+            "H Zajezdnia 1",
+            "H~2 Gamma 1",
+            "same Gamma 1",
+        ]
+    );
+    assert_eq!(feed.dates()["H"], ["2026-12-29"]);
+    assert_eq!(feed.dates()["H~2"], ["2026-12-28"]);
+    assert_eq!(feed.dates()["same"], ["2026-12-28", "2026-12-29"]);
+}
+
+#[test]
+fn a_trip_with_another_headsign_at_a_stop_becomes_two_trips() {
+    let source = |name, day, headsign: &str| {
+        archive(name)
+            .service("4", DAILY, day, day)
+            .trip("T", "4", 6, ABC)
+            .table(
+                "stop_times.txt",
+                &format!(
+                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\n\
+                     T,06:00:00,06:00:00,A,0,{headsign}\nT,06:05:00,06:05:00,C,1,\n"
+                ),
+            )
+    };
+    let archives = [
+        source("schedule_1.zip", "20261228", "przez Beta"),
+        source("schedule_2.zip", "20261229", ""),
+    ];
+
+    let feed = bench("2026-12-28").build(&archives).unwrap();
+
+    assert_eq!(
+        feed.values("stop_times.txt", &["trip_id", "stop_headsign"]),
+        ["T ", "T ", "T~2 przez Beta", "T~2 "]
+    );
+}
+
+#[test]
+fn stops_that_are_far_away_in_another_archive_are_reported() {
+    // B moves by 14 m and C by 1.1 km. Z does too, but no trip calls there.
+    let stops = |b: &str, c: &str| {
+        format!(
+            "stop_id,stop_code,stop_name,stop_lat,stop_lon\n\
+             A,1,Alfa,50.25,19.00\nB,2,Beta,50.25,{b}\nC,3,Gamma,{c},19.02\nZ,4,Zeta,{c},19.03\n"
+        )
+    };
+    let old = archive("schedule_1.zip")
+        .table("stops.txt", &stops("19.01", "50.26"))
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    let new = archive("schedule_2.zip")
+        .table("stops.txt", &stops("19.0102", "50.25"))
+        .service("4", DAILY, "20261229", "20261229")
+        .trip("T1", "4", 6, ABC);
+
+    let feed = bench("2026-12-28").build(&[old, new]).unwrap();
+
+    let moved = &feed.report.moved_stops;
+    assert_eq!(moved.keys().collect::<Vec<_>>(), ["C"]);
+    assert!((1100..1125).contains(&moved["C"]), "{moved:?}");
+    assert_eq!(
+        feed.values("stops.txt", &["stop_id", "stop_lat"])[2],
+        "C 50.250000"
+    );
+    assert!(
+        feed.report.warnings[0].contains("moved"),
+        "{:?}",
+        feed.report.warnings
+    );
+}
+
+#[test]
+fn trips_of_a_service_without_a_calendar_are_counted() {
+    let source = archive("schedule_1.zip")
+        .service("4", DAILY, "20261228", "20261228")
+        .service("5", DAILY, "20270101", "20270101")
+        .trip("T1", "4", 6, ABC)
+        .trip("later", "5", 6, ABC)
+        .trip("lost", "6", 6, ABC);
+    // This one also has a trip of a later date, which is not lost but simply not its turn.
+    let newer = archive("schedule_2.zip")
+        .service("5", DAILY, "20270101", "20270101")
+        .trip("T2", "5", 6, ABC);
+
+    let feed = bench("2026-12-28").build(&[source, newer]).unwrap();
+
+    assert_eq!(feed.dates().keys().collect::<Vec<_>>(), ["T1", "T2"]);
+    assert_eq!(feed.report.dropped_trips.unknown_service, 1);
+    assert!(
+        feed.report.warnings[0].contains("calendar"),
+        "{:?}",
+        feed.report.warnings
+    );
+}
+
 #[test]
 fn stops_that_are_not_for_passengers_are_removed_everywhere() {
     let source = archive("schedule_1.zip")
@@ -587,6 +781,44 @@ fn an_archive_without_trips_does_not_claim_its_dates() {
     );
 }
 
+/// One bad upload must not replace a full day.
+#[test]
+fn a_nearly_empty_archive_cannot_take_over_a_date() {
+    let with_trips = |name, count: usize| {
+        let archive = archive(name).service("4", DAILY, "20261228", "20261229");
+        ["T1", "T2", "T3", "T4", "T5", "T6"][..count]
+            .iter()
+            .fold(archive, |archive, id| archive.trip(id, "4", 6, ABC))
+    };
+    let full = with_trips("schedule_1.zip", 6);
+    let bench = bench("2026-12-28");
+    fs::write(bench.output(), "last good feed").unwrap();
+
+    let error = bench.error(&[full.clone(), with_trips("schedule_3.zip", 1)]);
+    for part in ["2026-12-28", "2026-12-29", "1 trip", "schedule_1.zip has 6"] {
+        assert!(error.contains(part), "{part:?} is not in {error:?}");
+    }
+    // Another bad upload in between must not make the first one look normal.
+    let archives = [
+        full.clone(),
+        with_trips("schedule_2.zip", 1),
+        with_trips("schedule_3.zip", 1),
+    ];
+    assert!(bench.error(&archives).contains("schedule_1.zip has 6"));
+    // Trips that lost their stop times are not trips.
+    let mut hollow = full.clone();
+    let times = hollow.tables.get_mut("stop_times.txt").unwrap();
+    times.truncate(times.find("T2,").unwrap());
+    assert!(bench.error(&[hollow]).contains("schedule_1.zip has 6"));
+    assert_eq!(fs::read(bench.output()).unwrap(), b"last good feed");
+
+    // A holiday timetable with a third of the trips is fine.
+    let feed = bench
+        .build(&[full, with_trips("schedule_2.zip", 2)])
+        .unwrap();
+    assert_eq!(feed.dates().keys().collect::<Vec<_>>(), ["T1", "T2"]);
+}
+
 /// Whatever goes wrong, the last good feed must survive.
 #[test]
 fn a_failed_build_leaves_the_old_feed_alone() {
@@ -614,6 +846,26 @@ fn a_failed_build_leaves_the_old_feed_alone() {
         (
             good.clone().service("5", DAILY, "20261301", "20261302"),
             "invalid date",
+        ),
+        (
+            good.clone()
+                .append("stop_times.txt", "T1,06:05:00,06:05:00,B,1,0,0,\n"),
+            "trip T1: stop_sequence 1 appears twice",
+        ),
+        (
+            good.clone()
+                .append("stop_times.txt", "T1,06:09:00,06:09:00,A,3,0,0,\n"),
+            "trip T1: time goes backwards at stop_sequence 3",
+        ),
+        (
+            good.clone()
+                .append("stop_times.txt", "T1,06:20:00,06:19:00,A,3,0,0,\n"),
+            "trip T1: time goes backwards at stop_sequence 3",
+        ),
+        (
+            good.clone()
+                .append("stop_times.txt", "T1,6.20,6.20,A,3,0,0,\n"),
+            "trip T1: invalid time \"6.20\"",
         ),
     ];
     for (source, expected) in cases {
@@ -740,4 +992,20 @@ fn the_independent_checker_tells_good_feeds_from_bad_ones() {
     let (status, output) = check();
     assert_eq!(status, Some(1), "{output}");
     assert!(output.contains("different stops or times"), "{output}");
+
+    // Two lines with one ID are fine as long as each trip is on the right one.
+    let [old, new] = archives_reusing_a_route_id();
+    bench.build(&[old.clone(), new.clone()]).unwrap();
+    let good = fs::read(bench.output()).unwrap();
+    let (status, output) = check();
+    assert_eq!(status, Some(0), "{output}");
+
+    let renamed = old.tables["routes.txt"].replace(",10,", ",11,");
+    bench
+        .build(&[old.table("routes.txt", &renamed), new])
+        .unwrap();
+    fs::write(bench.output(), good).unwrap();
+    let (status, output) = check();
+    assert_eq!(status, Some(1), "{output}");
+    assert!(output.contains("on another line"), "{output}");
 }

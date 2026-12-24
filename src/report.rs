@@ -16,8 +16,11 @@ pub struct Report {
     pub services: usize,
     pub trips_with_several_versions: usize,
     pub shapes_with_several_versions: usize,
+    pub routes_with_several_versions: usize,
     pub dropped_trips: DroppedTrips,
     pub trips_overlapping_in_block: usize,
+    /// Stops whose position differs between archives, with the distance in metres.
+    pub moved_stops: BTreeMap<String, u32>,
     pub shapes: ShapeCounts,
     pub stop_patterns: usize,
     pub stop_patterns_far_from_shape: usize,
@@ -38,6 +41,8 @@ pub struct ArchiveUse {
 pub struct DroppedTrips {
     pub fewer_than_two_stops: usize,
     pub unknown_route: usize,
+    /// The service is not in the calendar of the trip's archive.
+    pub unknown_service: usize,
 }
 
 #[derive(Debug, Default, Serialize)]
