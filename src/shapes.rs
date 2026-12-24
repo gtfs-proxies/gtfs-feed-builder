@@ -189,7 +189,8 @@ pub fn share(lines: &[Line], tolerance: f64) -> Vec<usize> {
 pub struct Placement {
     /// Centimetres along the line for every stop, strictly increasing.
     pub along: Vec<i64>,
-    /// The largest distance between a stop and the line, in metres.
+    /// The largest distance in metres between a stop and its place on the line. Counts
+    /// how far a stop had to be moved along the line to keep the distances increasing.
     pub worst_gap: f64,
 }
 
@@ -199,33 +200,36 @@ struct Pass {
     at: f64,
 }
 
-/// All places where the line passes close to a stop.
+/// All places where the line passes close to a stop: the points where walking on in
+/// either direction leads away from it.
 fn passes(line: &Line, stop: Xy) -> Vec<Pass> {
-    let all: Vec<Pass> = line
+    let nearest: Vec<(f64, f64)> = line
         .xy
         .windows(2)
-        .zip(line.along.windows(2))
-        .map(|(ends, along)| {
-            let (gap, t) = nearest(stop, ends[0], ends[1], 0.0);
-            let (from, to) = (along[0] as f64 / 100.0, along[1] as f64 / 100.0);
-            Pass {
+        .map(|ends| nearest(stop, ends[0], ends[1], 0.0))
+        .collect();
+    let limit = nearest.iter().map(|n| n.0).fold(f64::INFINITY, f64::min) + PASS_MARGIN_M;
+    let mut passes = Vec::new();
+    for (i, &(gap, t)) in nearest.iter().enumerate() {
+        // At a corner the next segment must lead away too. Its own `t` is then 0, which
+        // is not counted again.
+        let turns_away = match t {
+            0.0 => i == 0,
+            1.0 => nearest.get(i + 1).is_none_or(|next| next.1 == 0.0),
+            _ => true,
+        };
+        if turns_away && gap <= limit {
+            let (from, to) = (
+                line.along[i] as f64 / 100.0,
+                line.along[i + 1] as f64 / 100.0,
+            );
+            passes.push(Pass {
                 gap,
                 at: from + t * (to - from),
-            }
-        })
-        .collect();
-    let limit = all.iter().map(|p| p.gap).fold(f64::INFINITY, f64::min) + PASS_MARGIN_M;
-    let gaps: Vec<f64> = all.iter().map(|p| p.gap).collect();
-    all.into_iter()
-        .enumerate()
-        .filter(|(i, pass)| {
-            let before = i.checked_sub(1).map_or(f64::INFINITY, |j| gaps[j]);
-            let after = gaps.get(i + 1).copied().unwrap_or(f64::INFINITY);
-            // A shared vertex is nearest on both of its segments; take the first.
-            pass.gap <= limit && pass.gap < before && pass.gap <= after
-        })
-        .map(|(_, pass)| pass)
-        .collect()
+            });
+        }
+    }
+    passes
 }
 
 /// Place stops along a line in travel order. `hints` are the source's own distances in
@@ -270,7 +274,7 @@ pub fn place(line: &Line, stops: &[Xy], hints: &[Option<f64>]) -> Placement {
     }
 
     let mut along = vec![0; stops.len()];
-    let mut worst_gap: f64 = 0.0;
+    let mut gaps = vec![0.0; stops.len()];
     let mut choice = table.last().and_then(|row| {
         let best = row
             .iter()
@@ -282,11 +286,12 @@ pub fn place(line: &Line, stops: &[Xy], hints: &[Option<f64>]) -> Placement {
         let Some(index) = choice else { break };
         let pass = &candidates[i][index];
         along[i] = (pass.at * 100.0).round() as i64;
-        worst_gap = worst_gap.max(pass.gap);
+        gaps[i] = pass.gap;
         choice = Some(table[i][index].1);
     }
 
     // Consumers require strictly increasing distances that stay within the line.
+    let wanted = along.clone();
     for i in 1..along.len() {
         along[i] = along[i].max(along[i - 1] + 1);
     }
@@ -295,6 +300,9 @@ pub fn place(line: &Line, stops: &[Xy], hints: &[Option<f64>]) -> Placement {
         *value = (*value).min(limit).max(0);
         limit = *value - 1;
     }
+    let worst_gap = (0..along.len())
+        .map(|i| gaps[i] + (along[i] - wanted[i]).abs() as f64 / 100.0)
+        .fold(0.0, f64::max);
     Placement { along, worst_gap }
 }
 
@@ -328,6 +336,27 @@ mod tests {
             .iter()
             .map(|cm| (*cm as f64 / 100.0).round())
             .collect()
+    }
+
+    #[test]
+    fn a_road_driven_out_and_back_is_passed_twice() {
+        // One straight segment each way, so the two passes are neighbours in the line.
+        let l = line(&[(0.0, 0.0), (1000.0, 0.0), (0.0, 0.0)]);
+        let stops = [(0.0, 5.0), (500.0, -4.0), (1000.0, 5.0), (400.0, 5.0)];
+        assert_eq!(metres(&l, &stops, &[None; 4]), [0.0, 500.0, 1000.0, 1600.0]);
+    }
+
+    #[test]
+    fn a_stop_that_does_not_fit_the_travel_order_is_reported() {
+        let l = line(&[(0.0, 0.0), (1000.0, 0.0)]);
+        let xy = [(800.0, 3.0), (200.0, 3.0)].map(|(x, y)| Plane::at(LAT).project(at(x, y)));
+        let placed = place(&l, &xy, &[None; 2]);
+        assert!(placed.along[0] < placed.along[1]);
+        assert!(
+            (600.0..610.0).contains(&placed.worst_gap),
+            "{}",
+            placed.worst_gap
+        );
     }
 
     #[test]
