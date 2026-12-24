@@ -1,0 +1,699 @@
+//! Builds small feeds end to end and checks what a passenger would see.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+use gtfs_feed_builder::{Config, Day, Options, Report, build};
+use tempfile::TempDir;
+
+const CONFIG: &str = r#"
+[feed_info]
+publisher_name = "Test publisher"
+publisher_url = "https://example.com"
+lang = "pl"
+
+[[attribution]]
+organization_name = "Operator"
+url = "https://example.com/operator"
+operator = true
+
+[[drop_stops]]
+code_prefix = "GR"
+name_prefix = "granica"
+
+[[drop_stops]]
+name_contains = "[tech]"
+
+[shapes]
+source_distance_unit_m = 1000
+"#;
+
+const WEEKDAYS: &str = "monday,tuesday,wednesday,thursday,friday,saturday,sunday";
+const DAILY: &str = "1,1,1,1,1,1,1";
+
+type Row = BTreeMap<String, String>;
+
+#[derive(Clone)]
+struct Archive {
+    name: &'static str,
+    tables: BTreeMap<String, String>,
+}
+
+/// An archive with three stops on a straight street, one route and one shape.
+fn archive(name: &'static str) -> Archive {
+    Archive {
+        name,
+        tables: BTreeMap::new(),
+    }
+    .table("agency.txt", "agency_id,agency_name\n1,ZTM\n")
+    .table(
+        "routes.txt",
+        "route_id,agency_id,route_short_name,route_long_name,route_desc,route_type\n\
+         R1,1,1,Linia,,3\n",
+    )
+    .table(
+        "stops.txt",
+        "stop_id,stop_code,stop_name,stop_lat,stop_lon\n\
+         A,1,Alfa,50.25,19.00\nB,2,Beta,50.25,19.01\nC,3,Gamma,50.25,19.02\n",
+    )
+    .table(
+        "shapes.txt",
+        "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\n\
+         S1,1,50.25,19.00\nS1,2,50.25,19.01\nS1,3,50.25,19.02\n",
+    )
+    .table(
+        "calendar.txt",
+        &format!("service_id,{WEEKDAYS},start_date,end_date\n"),
+    )
+    .table(
+        "trips.txt",
+        "route_id,service_id,trip_id,block_id,shape_id\n",
+    )
+    .table(
+        "stop_times.txt",
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n",
+    )
+}
+
+impl Archive {
+    fn table(mut self, name: &str, text: &str) -> Self {
+        self.tables.insert(name.into(), text.into());
+        self
+    }
+
+    fn append(mut self, name: &str, text: &str) -> Self {
+        self.tables.get_mut(name).unwrap().push_str(text);
+        self
+    }
+
+    fn service(self, id: &str, flags: &str, start: &str, end: &str) -> Self {
+        self.append("calendar.txt", &format!("{id},{flags},{start},{end}\n"))
+    }
+
+    /// A trip on route R1 calling at `stops`, five minutes apart from `hour` o'clock.
+    fn trip(self, id: &str, service: &str, hour: u32, stops: &[&str]) -> Self {
+        let mut archive = self.append("trips.txt", &format!("R1,{service},{id},block-{id},S1\n"));
+        for (index, stop) in stops.iter().enumerate() {
+            let time = format!("{hour:02}:{:02}:00", index * 5);
+            let row = format!("{id},{time},{time},{stop},{index},\n");
+            archive = archive.append("stop_times.txt", &row);
+        }
+        archive
+    }
+}
+
+struct Bench {
+    dir: TempDir,
+    config: String,
+    today: &'static str,
+    keep_past_days: u16,
+    require_days: u16,
+}
+
+struct Feed {
+    tables: BTreeMap<String, Vec<u8>>,
+    report: Report,
+}
+
+fn bench(today: &'static str) -> Bench {
+    Bench {
+        dir: TempDir::new().unwrap(),
+        config: CONFIG.into(),
+        today,
+        keep_past_days: 0,
+        require_days: 1,
+    }
+}
+
+impl Bench {
+    fn output(&self) -> PathBuf {
+        self.dir.path().join("feed.zip")
+    }
+
+    fn build(&self, archives: &[Archive]) -> anyhow::Result<Feed> {
+        let config = self.dir.path().join("feed.toml");
+        fs::write(&config, &self.config)?;
+        let mut inputs = Vec::new();
+        for archive in archives {
+            let path = self.dir.path().join(archive.name);
+            let mut zip = zip::ZipWriter::new(File::create(&path)?);
+            for (name, text) in &archive.tables {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+                zip.write_all(text.as_bytes())?;
+            }
+            zip.finish()?;
+            inputs.push(path);
+        }
+        let report = build(
+            &Options {
+                inputs,
+                output: self.output(),
+                feed_version: "2026.1".into(),
+                today: Day::parse(self.today)?,
+                keep_past_days: self.keep_past_days,
+                require_days: self.require_days,
+            },
+            &Config::load(&config)?,
+        )?;
+        let mut zip = zip::ZipArchive::new(File::open(self.output())?)?;
+        let mut tables = BTreeMap::new();
+        for index in 0..zip.len() {
+            let mut member = zip.by_index(index)?;
+            let name = member.name()?.into_owned();
+            let mut data = Vec::new();
+            member.read_to_end(&mut data)?;
+            tables.insert(name, data);
+        }
+        Ok(Feed { tables, report })
+    }
+
+    fn error(&self, archives: &[Archive]) -> String {
+        match self.build(archives) {
+            Ok(_) => panic!("the build should have failed"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+}
+
+impl Feed {
+    fn rows(&self, table: &str) -> Vec<Row> {
+        let Some(data) = self.tables.get(table) else {
+            return Vec::new();
+        };
+        let data = data
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .expect("a byte order mark");
+        csv::Reader::from_reader(data)
+            .deserialize()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The values of some columns, joined with a space.
+    fn values(&self, table: &str, columns: &[&str]) -> Vec<String> {
+        let join = |row: &Row| {
+            let values: Vec<&str> = columns.iter().map(|c| row[*c].as_str()).collect();
+            values.join(" ")
+        };
+        self.rows(table).iter().map(join).collect()
+    }
+
+    /// The dates of each trip, worked out from the written calendar tables.
+    fn dates(&self) -> BTreeMap<String, Vec<String>> {
+        let mut services: BTreeMap<String, BTreeSet<Day>> = BTreeMap::new();
+        for row in self.rows("calendar.txt") {
+            let day = |name: &str| Day::parse(&row[name]).unwrap();
+            let days = (day("start_date").0..=day("end_date").0)
+                .map(Day)
+                .filter(|d| row[WEEKDAYS.split(',').nth(d.weekday()).unwrap()] == "1")
+                .collect();
+            let previous = services.insert(row["service_id"].clone(), days);
+            assert!(previous.is_none(), "two calendar rows for one service");
+        }
+        for row in self.rows("calendar_dates.txt") {
+            let day = Day::parse(&row["date"]).unwrap();
+            let days = services.get_mut(&row["service_id"]).unwrap();
+            let changed = match row["exception_type"].as_str() {
+                "1" => days.insert(day),
+                _ => days.remove(&day),
+            };
+            assert!(changed, "a pointless exception");
+        }
+        self.rows("trips.txt")
+            .iter()
+            .map(|trip| {
+                let days = services[&trip["service_id"]].iter();
+                (trip["trip_id"].clone(), days.map(|d| d.iso()).collect())
+            })
+            .collect()
+    }
+}
+
+fn dates(expected: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+    let owned = |days: &[&str]| days.iter().map(|d| (*d).to_owned()).collect();
+    expected
+        .iter()
+        .map(|(trip, days)| ((*trip).to_owned(), owned(days)))
+        .collect()
+}
+
+const ABC: &[&str] = &["A", "B", "C"];
+
+/// The bug this program exists for: "4" is a day type, not one service.
+#[test]
+fn a_service_id_reused_for_other_dates_keeps_both_timetables() {
+    let first = archive("schedule_1.zip")
+        .table("service_ext.txt", "service_id,service_name\n4,Ferie\n")
+        .service("4", DAILY, "20261228", "20261230")
+        .trip("4_1", "4", 6, ABC)
+        .trip("4_2", "4", 7, ABC);
+    let second = archive("schedule_2.zip")
+        .table("service_ext.txt", "service_id,service_name\n4,Ferie\n")
+        .service("4", DAILY, "20270104", "20270105")
+        .trip("4_1", "4", 6, ABC)
+        .trip("4_3", "4", 8, ABC);
+
+    let feed = bench("2026-12-28").build(&[first, second]).unwrap();
+
+    let (early, late) = (
+        ["2026-12-28", "2026-12-29", "2026-12-30"],
+        ["2027-01-04", "2027-01-05"],
+    );
+    let both = [&early[..], &late[..]].concat();
+    assert_eq!(
+        feed.dates(),
+        dates(&[("4_1", &both), ("4_2", &early), ("4_3", &late)])
+    );
+    // Each part of the split service keeps its name.
+    let services = feed.values("calendar.txt", &["service_id"]);
+    assert_eq!(services.len(), 3);
+    assert_eq!(feed.values("service_ext.txt", &["service_id"]), services);
+}
+
+#[test]
+fn a_partial_batch_is_filled_from_the_previous_one() {
+    let old = archive("schedule_1.zip")
+        .service("4", DAILY, "20261228", "20261231")
+        .trip("4_1", "4", 6, ABC)
+        .trip("4_cancelled", "4", 7, ABC);
+    let new = archive("schedule_2.zip")
+        .service("4", DAILY, "20261228", "20261229")
+        .trip("4_1", "4", 6, ABC)
+        .trip("4_added", "4", 8, ABC);
+    let mut bench = bench("2026-12-28");
+    bench.require_days = 4;
+
+    let feed = bench.build(&[old, new]).unwrap();
+
+    assert_eq!(
+        feed.dates(),
+        dates(&[
+            (
+                "4_1",
+                &["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"]
+            ),
+            ("4_added", &["2026-12-28", "2026-12-29"]),
+            ("4_cancelled", &["2026-12-30", "2026-12-31"]),
+        ])
+    );
+}
+
+#[test]
+fn calendar_exceptions_add_and_remove_dates() {
+    let source = archive("schedule_1.zip")
+        .service("W", "1,1,1,1,1,0,0", "20261228", "20270110")
+        .table(
+            "calendar_dates.txt",
+            "service_id,date,exception_type\n\
+             W,20270101,2\nW,20270106,2\nH,20270101,1\nH,20270106,1\n",
+        )
+        .trip("work", "W", 6, ABC)
+        .trip("holiday", "H", 9, ABC);
+
+    let feed = bench("2026-12-28").build(&[source]).unwrap();
+
+    assert_eq!(
+        feed.dates(),
+        dates(&[
+            ("holiday", &["2027-01-01", "2027-01-06"]),
+            (
+                "work",
+                &[
+                    "2026-12-28",
+                    "2026-12-29",
+                    "2026-12-30",
+                    "2026-12-31",
+                    "2027-01-04",
+                    "2027-01-05",
+                    "2027-01-07",
+                    "2027-01-08",
+                ]
+            ),
+        ])
+    );
+    assert_eq!(
+        feed.values(
+            "feed_info.txt",
+            &["feed_start_date", "feed_end_date", "feed_version"]
+        ),
+        ["20261228 20270108 2026.1"]
+    );
+}
+
+#[test]
+fn a_trip_id_reused_for_another_timetable_becomes_two_trips() {
+    let ext = "trip_id,operator_id\nT,";
+    let old = archive("schedule_1.zip")
+        .table("trips_ext.txt", &format!("{ext}old\n"))
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T", "4", 6, ABC);
+    let new = archive("schedule_2.zip")
+        .table("trips_ext.txt", &format!("{ext}new\n"))
+        .service("4", DAILY, "20261229", "20261229")
+        .trip("T", "4", 9, &["A", "C"]);
+
+    let feed = bench("2026-12-28").build(&[old, new]).unwrap();
+
+    assert_eq!(
+        feed.dates(),
+        dates(&[("T", &["2026-12-29"]), ("T~2", &["2026-12-28"])])
+    );
+    assert_eq!(
+        feed.values("stop_times.txt", &["trip_id", "departure_time", "stop_id"]),
+        [
+            "T 09:00:00 A",
+            "T 09:05:00 C",
+            "T~2 06:00:00 A",
+            "T~2 06:05:00 B",
+            "T~2 06:10:00 C",
+        ]
+    );
+    assert_eq!(
+        feed.values("trips_ext.txt", &["trip_id", "operator_id"]),
+        ["T new", "T~2 old"]
+    );
+    assert_eq!(feed.report.trips_with_several_versions, 1);
+}
+
+#[test]
+fn a_shape_id_reused_for_another_line_becomes_two_shapes() {
+    let old = archive("schedule_1.zip")
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    let new = archive("schedule_2.zip")
+        .table(
+            "shapes.txt",
+            "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\n\
+             S1,1,50.25,19.00\nS1,2,50.26,19.01\nS1,3,50.25,19.02\n",
+        )
+        .service("5", DAILY, "20261229", "20261229")
+        .trip("T2", "5", 6, ABC);
+
+    let feed = bench("2026-12-28").build(&[old, new]).unwrap();
+
+    assert_eq!(
+        feed.values("trips.txt", &["trip_id", "shape_id"]),
+        ["T1 S1~2", "T2 S1"]
+    );
+    // The straight line needs only its ends, the detour needs all three points.
+    assert_eq!(
+        feed.values("shapes.txt", &["shape_id", "shape_pt_lat"]),
+        [
+            "S1 50.250000",
+            "S1 50.260000",
+            "S1 50.250000",
+            "S1~2 50.250000",
+            "S1~2 50.250000",
+        ]
+    );
+}
+
+#[test]
+fn stops_that_are_not_for_passengers_are_removed_everywhere() {
+    let source = archive("schedule_1.zip")
+        .append(
+            "stops.txt",
+            "T,9,Zajezdnia [tech],50.25,18.99\nG,GR1,Granica stref,50.25,19.015\n\
+             P,GR2,Graniczna,50.25,19.005\n",
+        )
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, &["T", "A", "P", "G", "C"])
+        .trip("to-depot", "4", 7, &["C", "T"])
+        .table(
+            "trip_order_ext.txt",
+            "route_id,trip_id,order,stop_id\nR1,T1,1,T\nR1,T1,2,A\nR1,T1,3,P\nR1,to-depot,1,C\n",
+        );
+
+    let feed = bench("2026-12-28").build(&[source]).unwrap();
+
+    assert_eq!(feed.values("stops.txt", &["stop_id"]), ["A", "C", "P"]);
+    assert_eq!(
+        feed.values("stop_times.txt", &["trip_id", "stop_id", "stop_sequence"]),
+        ["T1 A 1", "T1 P 2", "T1 C 4"]
+    );
+    assert_eq!(
+        feed.values("trip_order_ext.txt", &["trip_id", "order"]),
+        ["T1 2", "T1 3"]
+    );
+    assert_eq!(feed.report.dropped_trips.fewer_than_two_stops, 1);
+    assert_eq!(feed.report.rows_left_out["trip_order_ext.txt"], 1);
+}
+
+#[test]
+fn the_newest_archive_decides_whether_a_stop_is_technical() {
+    let stops = |name: &str| {
+        format!(
+            "stop_id,stop_code,stop_name,stop_lat,stop_lon\n\
+             A,1,{name},50.25,19.00\nB,2,Beta,50.25,19.01\nC,3,Gamma,50.25,19.02\n"
+        )
+    };
+    let old = archive("schedule_1.zip")
+        .table("stops.txt", &stops("Alfa [tech]"))
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    let new = archive("schedule_2.zip")
+        .table("stops.txt", &stops("Alfa"))
+        .service("4", DAILY, "20261229", "20261229")
+        .trip("T1", "4", 6, ABC);
+
+    let feed = bench("2026-12-28").build(&[old, new]).unwrap();
+
+    assert_eq!(
+        feed.values("stops.txt", &["stop_name"]),
+        ["Alfa", "Beta", "Gamma"]
+    );
+    assert_eq!(feed.rows("stop_times.txt").len(), 3);
+}
+
+#[test]
+fn extension_tables_take_the_newest_row_and_all_columns() {
+    let old = archive("schedule_1.zip")
+        .table(
+            "vehicles_ext.txt",
+            "vehicle_class_id,name\nX,Old\nY,\"Zażółć, tramwaj\"\n",
+        )
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    let new = archive("schedule_2.zip")
+        .table("vehicles_ext.txt", "vehicle_class_id,floor\nX,low\n")
+        .table("contracts_ext.txt", "contract_id,name\n")
+        .service("4", DAILY, "20261229", "20261229")
+        .trip("T1", "4", 6, ABC);
+    let mut bench = bench("2026-12-28");
+    bench.config += "[tables]\n\"vehicles_ext.txt\" = [\"vehicle_class_id\"]\n\
+                     \"contracts_ext.txt\" = [\"contract_id\"]\n\
+                     \"operators_ext.txt\" = [\"operator_id\"]\n";
+
+    let feed = bench.build(&[old, new]).unwrap();
+
+    assert_eq!(
+        feed.values("vehicles_ext.txt", &["vehicle_class_id", "floor", "name"]),
+        ["X low ", "Y  Zażółć, tramwaj"]
+    );
+    assert_eq!(
+        feed.tables["contracts_ext.txt"],
+        "\u{FEFF}contract_id,name\r\n".as_bytes()
+    );
+    assert_eq!(
+        feed.report.warnings,
+        ["operators_ext.txt is listed in [tables] but no archive has it"]
+    );
+}
+
+#[test]
+fn losing_every_extension_table_or_a_key_column_fails() {
+    let source = archive("schedule_1.zip")
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    let mut bench = bench("2026-12-28");
+    bench.config += "[tables]\n\"vehicles_ext.txt\" = [\"vehicle_class_id\"]\n";
+
+    let error = bench.error(std::slice::from_ref(&source));
+    assert!(error.contains("none of the tables"), "{error}");
+    let error = bench.error(&[source.table("vehicles_ext.txt", "id\nX\n")]);
+    assert!(
+        error.contains("vehicles_ext.txt: missing key columns"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_table_nobody_configured_is_kept_and_reported() {
+    let source = archive("schedule_1.zip")
+        .table("news_ext.txt", "id,text\n2,b\n1,a\n1,a\n")
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+
+    let feed = bench("2026-12-28").build(&[source]).unwrap();
+
+    assert_eq!(feed.values("news_ext.txt", &["id", "text"]), ["1 a", "2 b"]);
+    assert!(feed.report.warnings[0].starts_with("news_ext.txt has no known key"));
+}
+
+#[test]
+fn past_days_are_kept_as_asked_and_expired_data_is_removed() {
+    let expired = archive("schedule_1.zip")
+        .append("routes.txt", "R9,1,9,Stara,,3\n")
+        .append("stops.txt", "Z,9,Zeta,50.25,19.03\n")
+        .service("4", DAILY, "20261220", "20261227")
+        .trip("gone", "4", 6, &["A", "Z"]);
+    let current = archive("schedule_2.zip")
+        .service("4", DAILY, "20261226", "20261229")
+        .trip("T1", "4", 6, ABC);
+    let archives = [expired, current];
+    let mut bench = bench("2026-12-28");
+
+    let feed = bench.build(&archives).unwrap();
+    assert_eq!(
+        feed.dates(),
+        dates(&[("T1", &["2026-12-28", "2026-12-29"])])
+    );
+    assert_eq!(feed.values("stops.txt", &["stop_id"]), ["A", "B", "C"]);
+    assert_eq!(feed.values("routes.txt", &["route_id"]), ["R1"]);
+    assert_eq!(feed.report.unused_archives, ["schedule_1.zip"]);
+
+    bench.keep_past_days = 3;
+    let feed = bench.build(&archives).unwrap();
+    assert_eq!(
+        feed.dates(),
+        dates(&[
+            (
+                "T1",
+                &["2026-12-26", "2026-12-27", "2026-12-28", "2026-12-29"]
+            ),
+            ("gone", &["2026-12-25"]),
+        ])
+    );
+}
+
+#[test]
+fn an_archive_without_trips_does_not_claim_its_dates() {
+    let full = archive("schedule_1.zip")
+        .service("4", DAILY, "20261228", "20261229")
+        .trip("T1", "4", 6, ABC);
+    let hollow = archive("schedule_2.zip").service("4", DAILY, "20261228", "20261229");
+
+    let feed = bench("2026-12-28").build(&[full, hollow]).unwrap();
+
+    assert_eq!(
+        feed.dates(),
+        dates(&[("T1", &["2026-12-28", "2026-12-29"])])
+    );
+}
+
+/// Whatever goes wrong, the last good feed must survive.
+#[test]
+fn a_failed_build_leaves_the_old_feed_alone() {
+    let good = archive("schedule_1.zip")
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    let mut bench = bench("2026-12-28");
+    bench.require_days = 2;
+    fs::write(bench.output(), "last good feed").unwrap();
+
+    let cases = [
+        (good.clone(), "no trips on 2026-12-29"),
+        (
+            good.clone().append("stop_times.txt", "T1,06:20:00\n"),
+            "stop_times.txt: malformed row",
+        ),
+        (
+            good.clone().trip("T1", "4", 6, ABC),
+            "trip_id \"T1\" appears twice",
+        ),
+        (
+            good.clone().trip("T2", "4", 6, &["A", "nowhere"]),
+            "stop nowhere is not in stops.txt",
+        ),
+        (
+            good.clone().service("5", DAILY, "20261301", "20261302"),
+            "invalid date",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = bench.error(&[source]);
+        assert!(error.contains(expected), "{expected:?} is not in {error:?}");
+        assert_eq!(fs::read(bench.output()).unwrap(), b"last good feed");
+    }
+    let mut truncated = good;
+    truncated.tables.remove("stop_times.txt");
+    assert!(bench.error(&[truncated]).contains("missing stop_times.txt"));
+}
+
+#[test]
+fn text_is_cleaned_and_written_in_the_published_format() {
+    let source = archive("schedule_1.zip")
+        .table(
+            "routes.txt",
+            "\u{FEFF}route_id,route_long_name,route_desc,route_type\r\n\
+             R1,TYCHY - ŻORY,Tychy - Bieruń - Żory,3\r\n",
+        )
+        .table(
+            "stops.txt",
+            "stop_id,stop_name,stop_lat,stop_lon\n\
+             A, Plac\u{200B} ,50.2500001,19\nB,Beta,50.25,19.01\nC,Gamma,50.25,19.02\n",
+        )
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+
+    let feed = bench("2026-12-28").build(&[source]).unwrap();
+
+    let text = |name: &str| String::from_utf8(feed.tables[name].clone()).unwrap();
+    assert_eq!(
+        text("routes.txt"),
+        "\u{FEFF}route_id,route_long_name,route_desc,route_type\r\n\
+         R1,Tychy - Żory,Tychy - Bieruń - Żory,3\r\n"
+    );
+    assert!(text("stops.txt").contains("\r\nA,Plac,50.250000,19.000000\r\n"));
+    assert!(text("attribution.txt").ends_with("Operator,https://example.com/operator,0,1,0\r\n"));
+}
+
+#[test]
+fn stop_distances_increase_and_ignore_the_order_of_source_rows() {
+    let source = archive("schedule_1.zip")
+        .service("4", DAILY, "20261228", "20261228")
+        .append("trips.txt", "R1,4,T1,,S1\n")
+        .append(
+            "stop_times.txt",
+            "T1,06:10:00,06:10:00,C,10,1.4\nT1,06:00:00,06:00:00,A,2,0\n\
+             T1,06:05:00,06:05:00,B,9,0.7\n",
+        );
+
+    let feed = bench("2026-12-28").build(&[source]).unwrap();
+
+    let rows = feed.rows("stop_times.txt");
+    let stops: Vec<&str> = rows.iter().map(|row| row["stop_id"].as_str()).collect();
+    assert_eq!(stops, ABC);
+    let along: Vec<f64> = rows
+        .iter()
+        .map(|row| row["shape_dist_traveled"].parse().unwrap())
+        .collect();
+    // 0.01 degrees of longitude at 50.25 N is about 711 m.
+    for (distance, expected) in along.iter().zip([0.0, 711.0, 1422.0]) {
+        assert!((distance - expected).abs() < 3.0, "{along:?}");
+    }
+}
+
+#[test]
+fn the_same_archives_always_give_the_same_bytes() {
+    let archives: Vec<Archive> = ["schedule_1.zip", "schedule_2.zip", "schedule_3.zip"]
+        .into_iter()
+        .zip(["20261228", "20261229", "20261230"])
+        .map(|(name, day)| {
+            archive(name)
+                .service("4", DAILY, day, "20261231")
+                .trip("T1", "4", 6, ABC)
+                .trip(name, "4", 7, &["A", "C"])
+        })
+        .collect();
+    let bench = bench("2026-12-28");
+    bench.build(&archives).unwrap();
+    let first = fs::read(bench.output()).unwrap();
+
+    let reversed: Vec<Archive> = archives.into_iter().rev().collect();
+    bench.build(&reversed).unwrap();
+
+    assert!(first == fs::read(bench.output()).unwrap());
+}

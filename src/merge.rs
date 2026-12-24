@@ -1145,6 +1145,16 @@ pub fn merge(
         .flat_map(|source| source.tables.keys())
         .filter(|name| !GENERATED.contains(&name.as_str()) && *name != "trips.txt")
         .collect();
+    let absent: Vec<&str> = config
+        .tables
+        .keys()
+        .filter(|name| !names.contains(name))
+        .map(String::as_str)
+        .collect();
+    ensure!(
+        absent.is_empty() || absent.len() < config.tables.len(),
+        "the archives have none of the tables listed in [tables]"
+    );
     let copied = names
         .into_par_iter()
         .map(|name| {
@@ -1159,6 +1169,11 @@ pub fn merge(
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    report.warnings.extend(
+        absent
+            .iter()
+            .map(|name| format!("{name} is listed in [tables] but no archive has it")),
+    );
     for table in copied {
         if table.left_out > 0 {
             report
