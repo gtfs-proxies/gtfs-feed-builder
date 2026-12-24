@@ -1,0 +1,54 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  release:
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # Required to publish the release.
+      contents: write
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      BINARY: gtfs-feed-builder-x86_64-linux
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          VERSION=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $VERSION in Cargo.toml"
+            exit 1
+          fi
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Build a static binary
+        env:
+          # glibc rather than musl, whose allocator is slow with many threads.
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --locked --release --target "$TARGET"
+          mkdir dist
+          cp "target/$TARGET/release/gtfs-feed-builder" "dist/$BINARY"
+          strip "dist/$BINARY"
+          file "dist/$BINARY" | tee /dev/stderr | grep -Eq 'static(-pie|ally) linked'
+          "dist/$BINARY" --version
+          (cd dist && sha256sum "$BINARY" | tee "$BINARY.sha256")
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

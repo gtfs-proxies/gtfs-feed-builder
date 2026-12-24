@@ -1,0 +1,106 @@
+# gtfs-feed-builder
+
+Builds one correct GTFS feed from several archives that each cover different dates.
+
+It was written for [ZTM Katowice](https://github.com/gtfs-proxies/24-ZTM-Katowice), which
+publishes a batch of archives every day, each covering a few days. The archives reuse
+service IDs as day types: `4` is "a weekday without school" in all of them, but stands for
+different trips and dates in each. Merging them by `service_id`, as GTFS tools usually do,
+loses whole days or shows several timetables at once.
+
+## Usage
+
+```
+gtfs-feed-builder --config feed.toml --output feed.zip \
+    --feed-version 2026.238 --keep-past-days 7 --require-days 7 \
+    --report report.json original/*.zip
+```
+
+`--help` lists all options. Releases contain a static binary for x86-64 Linux and its
+SHA-256 checksum.
+
+The build fails, and leaves an existing output file alone, if any of the next
+`--require-days` dates has no trips, if an archive has malformed rows, or if a trip calls at
+an unknown stop.
+
+## How archives are merged
+
+1. **Every date belongs to one archive:** the one with the highest file name that has trips on
+   that date. File names must therefore sort by age. If the newest batch is incomplete, older
+   archives fill the remaining dates.
+2. **A trip runs on a date only if that date's archive says so.** The same trip in several
+   archives becomes one trip that runs on all of their dates.
+3. **Services are named last.** A service with one set of dates keeps its ID. Otherwise each
+   set gets its own service, named after its first date: `4_20261228`. Every service has
+   exactly one row in `calendar.txt`.
+4. **The same ID with different content is kept twice.** The newest trip or shape keeps the
+   ID, older versions become `ID~2`, `ID~3`.
+5. **For other tables, the newest row wins.** Rows about trips, stops, routes or services that
+   are no longer in the feed are left out.
+
+Archives that decide no date any more are listed in the report as `unused_archives` and can be
+deleted.
+
+## Other clean-up
+
+- Shapes are simplified, equal ones are shared, and stop distances along the shape are
+  computed in metres. The distances in the source only help to choose between passes when a
+  line crosses or retraces itself.
+- Invisible characters are removed, and ALL CAPS route names get normal casing based on the
+  route description.
+- `feed_info.txt` and `attribution.txt` are generated.
+- Overlapping trips in a block are counted in the report, not changed.
+
+The same archives and options always give the same bytes.
+
+## Configuration
+
+Rules for one feed live in a `feed.toml`, kept in the repository that publishes the feed.
+
+```toml
+[feed_info]
+publisher_name = "GTFS Proxies (ZTM Katowice)"
+publisher_url = "https://github.com/gtfs-proxies"
+lang = "pl"
+contact_url = "https://github.com/gtfs-proxies/24-ZTM-Katowice" # optional
+
+[[attribution]]
+organization_name = "GZM ZTM"
+url = "https://otwartedane.metropoliagzm.pl"
+producer = true # also: operator, authority
+
+# Stops that are not for passengers. All conditions of a rule must hold, ignoring case in
+# names: code_prefix, name_prefix, name_contains.
+[[drop_stops]]
+name_contains = "[tech]"
+
+# Key columns of tables outside the GTFS specification. Tables with a trip_id need none.
+# The build fails if the archives have none of these tables.
+[tables]
+"stops_ext.txt" = ["stop_id"]
+
+[drop_columns]
+"stop_times.txt" = ["timepoint"]
+
+[shapes]
+tolerance_m = 0.64            # how far a simplified shape may stray
+source_distance_unit_m = 1000 # the source's shape_dist_traveled is in kilometres
+```
+
+## Development
+
+```
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                      # one test needs python3 (3.11 or later)
+```
+
+`tests/check_feed.py` compares a real feed with its archives. It shares no code with the
+program, so it does not repeat its mistakes:
+
+```
+python3 tests/check_feed.py --config feed.toml --from 2026-12-17 feed.zip original/*.zip
+```
+
+To release, set the version in `Cargo.toml`, run a build to update `Cargo.lock`, commit, and
+push a tag such as `v0.1.0`.

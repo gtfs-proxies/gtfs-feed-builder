@@ -69,11 +69,12 @@ fn archive(name: &'static str) -> Archive {
     )
     .table(
         "trips.txt",
-        "route_id,service_id,trip_id,block_id,shape_id\n",
+        "route_id,service_id,trip_id,trip_headsign,direction_id,block_id,shape_id\n",
     )
     .table(
         "stop_times.txt",
-        "trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n",
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type,\
+         shape_dist_traveled\n",
     )
 }
 
@@ -94,10 +95,13 @@ impl Archive {
 
     /// A trip on route R1 calling at `stops`, five minutes apart from `hour` o'clock.
     fn trip(self, id: &str, service: &str, hour: u32, stops: &[&str]) -> Self {
-        let mut archive = self.append("trips.txt", &format!("R1,{service},{id},block-{id},S1\n"));
+        let mut archive = self.append(
+            "trips.txt",
+            &format!("R1,{service},{id},Gamma,0,block-{id},S1\n"),
+        );
         for (index, stop) in stops.iter().enumerate() {
             let time = format!("{hour:02}:{:02}:00", index * 5);
-            let row = format!("{id},{time},{time},{stop},{index},\n");
+            let row = format!("{id},{time},{time},{stop},{index},0,0,\n");
             archive = archive.append("stop_times.txt", &row);
         }
         archive
@@ -654,11 +658,11 @@ fn text_is_cleaned_and_written_in_the_published_format() {
 fn stop_distances_increase_and_ignore_the_order_of_source_rows() {
     let source = archive("schedule_1.zip")
         .service("4", DAILY, "20261228", "20261228")
-        .append("trips.txt", "R1,4,T1,,S1\n")
+        .append("trips.txt", "R1,4,T1,,,,S1\n")
         .append(
             "stop_times.txt",
-            "T1,06:10:00,06:10:00,C,10,1.4\nT1,06:00:00,06:00:00,A,2,0\n\
-             T1,06:05:00,06:05:00,B,9,0.7\n",
+            "T1,06:10:00,06:10:00,C,10,,,1.4\nT1,06:00:00,06:00:00,A,2,,,0\n\
+             T1,06:05:00,06:05:00,B,9,,,0.7\n",
         );
 
     let feed = bench("2026-12-28").build(&[source]).unwrap();
@@ -696,4 +700,44 @@ fn the_same_archives_always_give_the_same_bytes() {
     bench.build(&reversed).unwrap();
 
     assert!(first == fs::read(bench.output()).unwrap());
+}
+
+/// `check_feed.py` must accept a good feed and notice when an archive was not used.
+#[test]
+fn the_independent_checker_tells_good_feeds_from_bad_ones() {
+    let old = archive("schedule_1.zip")
+        .append("stops.txt", "T,9,Zajezdnia [tech],50.25,18.99\n")
+        .service("4", DAILY, "20261228", "20261230")
+        .trip("T1", "4", 6, &["T", "A", "B", "C"])
+        .trip("T2", "4", 7, ABC);
+    let new = archive("schedule_2.zip")
+        .service("4", DAILY, "20261229", "20261229")
+        .trip("T1", "4", 9, ABC);
+    let archives = [old, new];
+    let bench = bench("2026-12-28");
+    let check = || {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let result = std::process::Command::new("python3")
+            .args(["-B", &format!("{root}/tests/check_feed.py"), "--config"])
+            .arg(bench.dir.path().join("feed.toml"))
+            .args(["--from", "2026-12-28"])
+            .arg(bench.output())
+            .args(archives.iter().map(|a| bench.dir.path().join(a.name)))
+            .output()
+            .expect("python3 is installed");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (
+            result.status.code(),
+            text(&result.stdout) + &text(&result.stderr),
+        )
+    };
+
+    bench.build(&archives).unwrap();
+    let (status, output) = check();
+    assert_eq!(status, Some(0), "{output}");
+
+    bench.build(&archives[..1]).unwrap();
+    let (status, output) = check();
+    assert_eq!(status, Some(1), "{output}");
+    assert!(output.contains("different stops or times"), "{output}");
 }
