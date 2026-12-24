@@ -20,6 +20,7 @@ the merge rules there are the specification.
 - `calendar`: dates, choosing archives, naming services.
 - `merge`: trips, stops, references and all output tables.
 - `shapes`: simplifying, sharing, and placing stops along a line.
+- `osm`: reads roads and tracks from OpenStreetMap and moves shapes onto them (`--osm`).
 - `check`: the empty-day gate and block overlaps.
 - `text`, `write`, `report`, `config`: what their names say.
 

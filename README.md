@@ -64,6 +64,29 @@ deleted.
 
 The same archives and options always give the same bytes.
 
+## Shapes from OpenStreetMap
+
+With `--osm FILE`, shapes follow the roads and tram tracks of an OpenStreetMap extract, such
+as one from [Geofabrik](https://download.geofabrik.de/europe/poland.html):
+
+```
+curl -LO https://download.geofabrik.de/europe/poland/slaskie-latest.osm.pbf
+gtfs-feed-builder --osm slaskie-latest.osm.pbf --config feed.toml --output feed.zip original/*.zip
+```
+
+- The path of every bus, trolleybus and tram shape is the connected way through the network,
+  in the permitted direction, that stays closest to the shape from start to end. The source's
+  shape decides where a vehicle goes; OpenStreetMap only decides where exactly the road is.
+- Where no road is within about 20 m, or no track within about 45 m, the source's line is
+  kept. The report counts these kilometres as `kilometres_kept`.
+- Other kinds of vehicles, and shapes that several kinds share, are left alone. Trips, times
+  and stops never change; the distances of stops along the shape are computed again.
+- The extract has to cover the whole feed. Outside of it, shapes are kept as they are.
+
+The shapes are then data from OpenStreetMap, under the
+[ODbL](https://www.openstreetmap.org/copyright). The build adds "OpenStreetMap contributors"
+to `attribution.txt`. Whoever publishes the feed has to offer its shapes under the same licence.
+
 ## Configuration
 
 Rules for one feed live in a `feed.toml`, kept in the repository that publishes the feed.

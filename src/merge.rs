@@ -7,15 +7,18 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use csv::StringRecord;
 use rayon::prelude::*;
 
+use crate::Options;
 use crate::archive::Table;
 use crate::calendar::{self, Day, Days, WEEKDAYS};
 use crate::config::Config;
-use crate::report::Report;
+use crate::osm::{self, Kind};
+use crate::report::{OsmCounts, Report};
 use crate::shapes::{self, LatLon, Line, Plane};
 use crate::text::{clean, route_names};
 use crate::write::{Output, Rows};
@@ -35,6 +38,11 @@ const FAR_FROM_SHAPE_M: f64 = 100.0;
 /// Stops whose positions in two sources are further apart than this are reported.
 const MOVED_STOP_M: f64 = 100.0;
 const TRIPS_PER_TASK: usize = 1024;
+/// The licence of OpenStreetMap asks to name it.
+const OSM_ATTRIBUTION: [&str; 2] = [
+    "OpenStreetMap contributors",
+    "https://www.openstreetmap.org/copyright",
+];
 
 /// An archive that was chosen for at least one date.
 pub struct Source {
@@ -125,6 +133,8 @@ struct Routes {
     /// For each source, the output IDs of the routes that had to be renamed.
     renamed: Vec<HashMap<String, String>>,
     ids: HashSet<String>,
+    /// The `route_type` of each route, by output ID.
+    types: HashMap<String, String>,
 }
 
 impl Routes {
@@ -191,7 +201,13 @@ fn read_routes(sources: &[Source], report: &mut Report) -> Result<Routes> {
         renamed.push(names);
     }
     report.routes_with_several_versions = versions.values().filter(|v| v.len() > 1).count();
-    Ok(Routes { renamed, ids })
+    let types = versions.into_values().flatten();
+    let types = types.map(|((_, kind), name)| (name, kind)).collect();
+    Ok(Routes {
+        renamed,
+        ids,
+        types,
+    })
 }
 
 /// Read all stops, newest source first, and decide which ones to leave out.
@@ -576,7 +592,9 @@ fn geometry(
     sources: &[Source],
     trips: &[Trip],
     stops: &Stops,
+    routes: &Routes,
     config: &Config,
+    osm: Option<&Path>,
     report: &mut Report,
 ) -> Result<Geometry> {
     // One entry per distinct shape, taken from the newest source that has it.
@@ -634,8 +652,20 @@ fn geometry(
             report.shapes.without_length += 1;
         }
     }
-    let (names, lines): (Vec<String>, Vec<Line>) = lines.into_iter().unzip();
-    let shared = shapes::share(&lines, tolerance);
+    let (names, mut lines): (Vec<String>, Vec<Line>) = lines.into_iter().unzip();
+    let mut shared = shapes::share(&lines, tolerance);
+    if let Some(path) = osm {
+        let mut kinds: BTreeMap<usize, BTreeSet<Option<Kind>>> = BTreeMap::new();
+        for trip in trips {
+            if let Some(line) = trip.found.shape.as_ref().and_then(|s| position.get(s)) {
+                let kind = Kind::of(&routes.types[&trip.found.route]);
+                kinds.entry(shared[*line]).or_default().insert(kind);
+            }
+        }
+        follow_osm(path, &mut lines, &kinds, plane, tolerance, report)?;
+        let again = shapes::share(&lines, tolerance);
+        shared = shared.into_iter().map(|line| again[line]).collect();
+    }
 
     // Many trips have the same stops on the same line; place each combination once.
     let layout: Vec<_> = sources
@@ -737,6 +767,59 @@ fn geometry(
             .collect(),
         placements: placed.into_iter().map(|p| p.along).collect(),
     })
+}
+
+/// Move lines onto the roads or tracks of an OpenStreetMap extract. Lines used by several
+/// kinds of vehicles, or by ones that run on neither, stay as they are.
+fn follow_osm(
+    path: &Path,
+    lines: &mut [Line],
+    kinds: &BTreeMap<usize, BTreeSet<Option<Kind>>>,
+    plane: Plane,
+    tolerance: f64,
+    report: &mut Report,
+) -> Result<()> {
+    let wanted: Vec<(usize, Kind)> = kinds
+        .iter()
+        .filter(|(_, kinds)| kinds.len() == 1)
+        .filter_map(|(line, kinds)| Some((*line, (*kinds.first()?)?)))
+        .collect();
+    if wanted.is_empty() {
+        let warning = "no shapes of buses or trams that could be moved onto OpenStreetMap";
+        report.warnings.push(warning.into());
+        return Ok(());
+    }
+    let points: Vec<&[LatLon]> = wanted.iter().map(|(l, _)| &lines[*l].points[..]).collect();
+    let networks = osm::load(path, plane, &points)?;
+    let followed: Vec<_> = wanted
+        .par_iter()
+        .map(|(line, kind)| {
+            let followed = networks[kind].follow(&lines[*line].points, plane);
+            let line = Line::new(&followed.points, plane, tolerance);
+            (line, followed.on_m, followed.off_m)
+        })
+        .collect();
+    let mut metres: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((index, kind), (line, on, off)) in wanted.into_iter().zip(followed) {
+        let name = match kind {
+            Kind::Road => "road",
+            Kind::Tram => "tram",
+        };
+        let counts: &mut OsmCounts = report.osm.entry(name).or_default();
+        counts.shapes += 1;
+        counts.shapes_fully_moved += usize::from(off == 0.0);
+        let sums = metres.entry(name).or_default();
+        *sums = (sums.0 + on + off, sums.1 + off);
+        if let Some(line) = line {
+            lines[index] = line;
+        }
+    }
+    for (name, (all, kept)) in metres {
+        let counts = report.osm.entry(name).or_default();
+        counts.kilometres = (all / 1000.0).round() as u64;
+        counts.kilometres_kept = (kept / 1000.0).round() as u64;
+    }
+    Ok(())
 }
 
 fn sequence_of(row: &StringRecord, column: usize) -> Result<u32> {
@@ -992,7 +1075,7 @@ fn write_feed_info(
     Output::new("feed_info.txt", &columns, vec![rows])
 }
 
-fn write_attribution(config: &Config) -> Result<Output> {
+fn write_attribution(config: &Config, osm: bool) -> Result<Output> {
     let mut rows = Rows::default();
     let flag = |on| if on { "1" } else { "0" };
     for a in &config.attribution {
@@ -1003,6 +1086,10 @@ fn write_attribution(config: &Config) -> Result<Output> {
             flag(a.operator),
             flag(a.authority),
         ])?;
+    }
+    if osm {
+        let [name, url] = OSM_ATTRIBUTION;
+        rows.push([name, url, "0", "0", "0"])?;
     }
     let columns = [
         "organization_name",
@@ -1194,7 +1281,7 @@ fn copy_keyed_table(
 pub fn merge(
     sources: &[Source],
     config: &Config,
-    version: &str,
+    options: &Options,
     report: &mut Report,
 ) -> Result<Merged> {
     let stops = read_stops(sources, config)?;
@@ -1275,11 +1362,23 @@ pub fn merge(
         *trips_per_day.entry(*day).or_default() += 1;
     }
 
-    let geometry = geometry(sources, &trips, &stops, config, report)?;
+    let geometry = geometry(
+        sources,
+        &trips,
+        &stops,
+        &routes,
+        config,
+        options.osm.as_deref(),
+        report,
+    )?;
     let mut tables = write_calendar(&services)?;
-    tables.push(write_feed_info(config, version, &trips_per_day)?);
-    if !config.attribution.is_empty() {
-        tables.push(write_attribution(config)?);
+    tables.push(write_feed_info(
+        config,
+        &options.feed_version,
+        &trips_per_day,
+    )?);
+    if !config.attribution.is_empty() || options.osm.is_some() {
+        tables.push(write_attribution(config, options.osm.is_some())?);
     }
     let (trip_table, stop_times) = rayon::join(
         || write_trips(sources, config, &trips, &services, &geometry),

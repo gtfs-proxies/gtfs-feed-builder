@@ -11,7 +11,8 @@ const PASS_MARGIN_M: f64 = 50.0;
 /// Source distances are rounded and measured differently; ignore smaller mismatches.
 const HINT_SLACK_M: f64 = 150.0;
 
-type Xy = [f64; 2];
+/// Metres east and north on a `Plane`.
+pub type Xy = [f64; 2];
 
 /// Latitude and longitude in degrees.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +22,14 @@ impl LatLon {
     /// Rounded to the six decimals that are written to the feed.
     fn rounded(self) -> (i64, i64) {
         ((self.0 * 1e6).round() as i64, (self.1 * 1e6).round() as i64)
+    }
+
+    /// The point at a fraction of the way to another one nearby.
+    pub fn towards(self, other: Self, fraction: f64) -> Self {
+        Self(
+            self.0 + (other.0 - self.0) * fraction,
+            self.1 + (other.1 - self.1) * fraction,
+        )
     }
 
     pub fn metres_to(self, other: Self) -> f64 {
@@ -53,13 +62,13 @@ impl Plane {
     }
 }
 
-fn distance(a: Xy, b: Xy) -> f64 {
+pub fn distance(a: Xy, b: Xy) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// The closest point of segment `a`-`b` to `p`, as distance and fraction of the segment.
 /// Fractions below `from` are not considered.
-fn nearest(p: Xy, a: Xy, b: Xy, from: f64) -> (f64, f64) {
+pub fn nearest(p: Xy, a: Xy, b: Xy, from: f64) -> (f64, f64) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let length2 = dx * dx + dy * dy;
     let t = if length2 > 0.0 {
