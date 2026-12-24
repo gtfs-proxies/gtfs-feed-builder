@@ -136,8 +136,12 @@ fn bench(today: &'static str) -> Bench {
 /// The tags and points (latitude, longitude) of a road or something else.
 type OsmWay<'a> = (&'a [(&'a str, &'a str)], &'a [(f64, f64)]);
 
-/// An uncompressed `.osm.pbf` file.
-fn osm_file(ways: &[OsmWay]) -> Vec<u8> {
+/// The tags and members (type, ID and role) of a relation. The types are 0 for nodes and 1 for
+/// ways. Ways, and the points of all ways, are numbered from 1.
+type OsmRelation<'a> = (&'a [(&'a str, &'a str)], &'a [(u64, i64, &'a str)]);
+
+/// An uncompressed `.osm.pbf` file. `stops` are the numbers of points where vehicles stop.
+fn osm_file(ways: &[OsmWay], stops: &[i64], relations: &[OsmRelation]) -> Vec<u8> {
     fn varint(mut value: u64) -> Vec<u8> {
         let mut bytes = Vec::new();
         while value > 127 {
@@ -172,7 +176,12 @@ fn osm_file(ways: &[OsmWay]) -> Vec<u8> {
             node += 1;
             let degrees = |value: f64| signed((value * 1e7).round() as i64);
             let place = [number(8, degrees(*lat)), number(9, degrees(*lon))].concat();
-            group.extend(bytes(1, &[number(1, signed(node)), place].concat()));
+            let mut content = [number(1, signed(node)), place].concat();
+            if stops.contains(&node) {
+                content.extend(bytes(2, &text("public_transport")));
+                content.extend(bytes(3, &text("stop_position")));
+            }
+            group.extend(bytes(1, &content));
             // Each node is given as the difference to the one before.
             nodes.extend(varint(signed(if index == 0 { node } else { 1 })));
         }
@@ -183,6 +192,26 @@ fn osm_file(ways: &[OsmWay]) -> Vec<u8> {
             bytes(8, &nodes),
         ];
         group.extend(bytes(3, &way.concat()));
+    }
+    for (id, (tags, members)) in (1..).zip(relations) {
+        let keys: Vec<u8> = tags.iter().flat_map(|(key, _)| text(key)).collect();
+        let values: Vec<u8> = tags.iter().flat_map(|(_, value)| text(value)).collect();
+        let roles: Vec<u8> = members.iter().flat_map(|(_, _, role)| text(role)).collect();
+        let (mut ids, mut before) = (Vec::new(), 0);
+        for (_, member, _) in *members {
+            ids.extend(varint(signed(member - before)));
+            before = *member;
+        }
+        let kinds: Vec<u8> = members.iter().flat_map(|m| varint(m.0)).collect();
+        let relation = [
+            number(1, id),
+            bytes(2, &keys),
+            bytes(3, &values),
+            bytes(8, &roles),
+            bytes(9, &ids),
+            bytes(10, &kinds),
+        ];
+        group.extend(bytes(4, &relation.concat()));
     }
     let strings: Vec<u8> = strings
         .iter()
@@ -196,9 +225,13 @@ fn osm_file(ways: &[OsmWay]) -> Vec<u8> {
 }
 
 impl Bench {
-    fn osm(mut self, ways: &[OsmWay]) -> Self {
+    fn osm(self, ways: &[OsmWay]) -> Self {
+        self.osm_with_stops(ways, &[], &[])
+    }
+
+    fn osm_with_stops(mut self, ways: &[OsmWay], stops: &[i64], routes: &[OsmRelation]) -> Self {
         let path = self.dir.path().join("area.osm.pbf");
-        fs::write(&path, osm_file(ways)).unwrap();
+        fs::write(&path, osm_file(ways, stops, routes)).unwrap();
         self.osm = Some(path);
         self
     }
@@ -1177,4 +1210,58 @@ fn shapes_follow_the_streets_of_an_openstreetmap_file_if_asked() {
         "{error}"
     );
     assert_eq!(fs::read(bench.output()).unwrap(), before);
+}
+
+#[test]
+fn stops_and_routes_of_openstreetmap_show_which_road_a_bus_takes() {
+    let source = archive("20261228_a.zip")
+        .service("1", DAILY, "20261228", "20261228")
+        .trip("T1", "1", 6, ABC);
+    let street = [
+        (50.25, 18.99),
+        (50.25, 19.005),
+        (50.25, 19.015),
+        (50.25, 19.03),
+    ];
+    // Point 7 is where buses stop on a lane 11 m to the south, next to the platform for B.
+    let lane = [
+        (50.25, 19.005),
+        (50.2499, 19.0055),
+        (50.2499, 19.01),
+        (50.2499, 19.0145),
+        (50.25, 19.015),
+    ];
+    let platform = [(50.24985, 19.0099), (50.24985, 19.0101)];
+    let highway = [("highway", "tertiary")];
+    // Points on two ways have to be the same node, so the lane is one way with the street.
+    let whole: Vec<(f64, f64)> = [&street[..2], &lane[1..4], &street[2..]].concat();
+    let ways: [OsmWay; 3] = [
+        (&highway, &street),
+        (
+            &[("highway", "service"), ("psv", "yes"), ("vehicle", "no")],
+            &whole,
+        ),
+        (
+            &[("public_transport", "platform"), ("gtfs:stop_id", "B")],
+            &platform,
+        ),
+    ];
+    let route: OsmRelation = (
+        &[("type", "route"), ("route", "bus"), ("ref", "1")],
+        &[(0, 8, "stop"), (1, 3, "platform"), (1, 2, "")],
+    );
+    let latitudes = |bench: Bench| {
+        let feed = bench.build(std::slice::from_ref(&source)).unwrap();
+        let counts = &feed.report.osm["road"];
+        let known = (counts.stops_with_known_place, counts.stops_missed);
+        let mut latitudes = feed.values("shapes.txt", &["shape_pt_lat"]);
+        latitudes.sort();
+        latitudes.dedup();
+        (latitudes, known)
+    };
+    let (path, known) = latitudes(bench("2026-12-28").osm(&ways[..1]));
+    assert_eq!((path, known), (vec!["50.250000".to_owned()], (0, 0)));
+    let (path, known) = latitudes(bench("2026-12-28").osm_with_stops(&ways, &[8], &[route]));
+    assert_eq!(path, ["50.249900", "50.250000"]);
+    assert_eq!(known, (1, 0));
 }

@@ -66,4 +66,8 @@ pub struct OsmCounts {
     pub kilometres: u64,
     /// Kilometres without a suitable road or track nearby, where the source's line was kept.
     pub kilometres_kept: u64,
+    /// Calls at stops whose place on the road or track is in the map, counted once per shape.
+    pub stops_with_known_place: usize,
+    /// Those that the shape does not pass at that place.
+    pub stops_missed: usize,
 }

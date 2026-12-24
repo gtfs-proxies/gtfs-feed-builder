@@ -19,7 +19,7 @@ use crate::calendar::{self, Day, Days, WEEKDAYS};
 use crate::config::Config;
 use crate::osm::{self, Kind};
 use crate::report::{OsmCounts, Report};
-use crate::shapes::{self, LatLon, Line, Plane};
+use crate::shapes::{self, LatLon, Line, Plane, Xy};
 use crate::text::{clean, route_names};
 use crate::write::{Output, Rows};
 
@@ -133,8 +133,8 @@ struct Routes {
     /// For each source, the output IDs of the routes that had to be renamed.
     renamed: Vec<HashMap<String, String>>,
     ids: HashSet<String>,
-    /// The `route_type` of each route, by output ID.
-    types: HashMap<String, String>,
+    /// The number (or name) and `route_type` of each route, by output ID.
+    lines: HashMap<String, (String, String)>,
 }
 
 impl Routes {
@@ -201,12 +201,12 @@ fn read_routes(sources: &[Source], report: &mut Report) -> Result<Routes> {
         renamed.push(names);
     }
     report.routes_with_several_versions = versions.values().filter(|v| v.len() > 1).count();
-    let types = versions.into_values().flatten();
-    let types = types.map(|((_, kind), name)| (name, kind)).collect();
+    let lines = versions.into_values().flatten();
+    let lines = lines.map(|(line, name)| (name, line)).collect();
     Ok(Routes {
         renamed,
         ids,
-        types,
+        lines,
     })
 }
 
@@ -653,19 +653,7 @@ fn geometry(
         }
     }
     let (names, mut lines): (Vec<String>, Vec<Line>) = lines.into_iter().unzip();
-    let mut shared = shapes::share(&lines, tolerance);
-    if let Some(path) = osm {
-        let mut kinds: BTreeMap<usize, BTreeSet<Option<Kind>>> = BTreeMap::new();
-        for trip in trips {
-            if let Some(line) = trip.found.shape.as_ref().and_then(|s| position.get(s)) {
-                let kind = Kind::of(&routes.types[&trip.found.route]);
-                kinds.entry(shared[*line]).or_default().insert(kind);
-            }
-        }
-        follow_osm(path, &mut lines, &kinds, plane, tolerance, report)?;
-        let again = shapes::share(&lines, tolerance);
-        shared = shared.into_iter().map(|line| again[line]).collect();
-    }
+    let shared = shapes::share(&lines, tolerance);
 
     // Many trips have the same stops on the same line; place each combination once.
     let layout: Vec<_> = sources
@@ -680,8 +668,7 @@ fn geometry(
             ))
         })
         .collect::<Result<_>>()?;
-    type Pattern = (usize, Vec<(usize, Option<i64>)>);
-    let patterns: Vec<Option<Pattern>> = trips
+    let mut patterns: Vec<Option<Pattern>> = trips
         .par_iter()
         .map(|trip| {
             let Some(line) = trip.found.shape.as_ref().and_then(|s| position.get(s)) else {
@@ -710,6 +697,22 @@ fn geometry(
             Ok(located.then_some((shared[*line], calls)))
         })
         .collect::<Result<_>>()?;
+    if let Some(path) = osm {
+        let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
+        for (trip, pattern) in trips.iter().zip(&patterns) {
+            let Some(pattern) = pattern else { continue };
+            let (name, kind) = &routes.lines[&trip.found.route];
+            let line = uses.entry(pattern.0).or_default();
+            line.kinds.insert(Kind::of(kind));
+            line.names.insert(name);
+            line.patterns.insert(pattern);
+        }
+        follow_osm(path, &mut lines, &uses, stops, plane, tolerance, report)?;
+        let again = shapes::share(&lines, tolerance);
+        for pattern in patterns.iter_mut().flatten() {
+            pattern.0 = again[pattern.0];
+        }
+    }
     let mut index: HashMap<&Pattern, usize> = HashMap::new();
     let mut distinct: Vec<&Pattern> = Vec::new();
     let trips: Vec<Option<(usize, usize)>> = patterns
@@ -726,16 +729,8 @@ fn geometry(
     let placed: Vec<shapes::Placement> = distinct
         .par_iter()
         .map(|(line, calls)| {
-            let xy: Vec<_> = calls
-                .iter()
-                .filter_map(|(stop, _)| stops.list[*stop].position)
-                .map(|position| plane.project(position))
-                .collect();
-            let hints: Vec<_> = calls
-                .iter()
-                .map(|(_, hint)| hint.map(|h| h as f64))
-                .collect();
-            shapes::place(&lines[*line], &xy, &hints)
+            let position = |stop: usize| stops.list[stop].position.map(|p| plane.project(p));
+            place(&lines[*line], calls, position, |_, _| false)
         })
         .collect();
     report.stop_patterns = placed.len();
@@ -769,45 +764,94 @@ fn geometry(
     })
 }
 
+/// A line, and the stops of a trip on it with the source's own distances in metres.
+type Pattern = (usize, Vec<(usize, Option<i64>)>);
+
+fn place(
+    line: &Line,
+    calls: &[(usize, Option<i64>)],
+    position: impl Fn(usize) -> Option<Xy>,
+    against: impl Fn(usize, Xy) -> bool,
+) -> shapes::Placement {
+    let xy: Vec<Xy> = calls
+        .iter()
+        .filter_map(|(stop, _)| position(*stop))
+        .collect();
+    let hints: Vec<_> = calls
+        .iter()
+        .map(|(_, hint)| hint.map(|h| h as f64))
+        .collect();
+    shapes::place(line, &xy, &hints, |call, heading| {
+        against(calls[call].0, heading)
+    })
+}
+
+/// The trips on a line.
+#[derive(Default)]
+struct Use<'a> {
+    kinds: BTreeSet<Option<Kind>>,
+    names: BTreeSet<&'a str>,
+    patterns: BTreeSet<&'a Pattern>,
+}
+
 /// Move lines onto the roads or tracks of an OpenStreetMap extract. Lines used by several
 /// kinds of vehicles, or by ones that run on neither, stay as they are.
 fn follow_osm(
     path: &Path,
     lines: &mut [Line],
-    kinds: &BTreeMap<usize, BTreeSet<Option<Kind>>>,
+    uses: &BTreeMap<usize, Use>,
+    stops: &Stops,
     plane: Plane,
     tolerance: f64,
     report: &mut Report,
 ) -> Result<()> {
-    let wanted: Vec<(usize, Kind)> = kinds
+    let wanted: Vec<(usize, Kind, &Use)> = uses
         .iter()
-        .filter(|(_, kinds)| kinds.len() == 1)
-        .filter_map(|(line, kinds)| Some((*line, (*kinds.first()?)?)))
+        .filter(|(_, line)| line.kinds.len() == 1)
+        .filter_map(|(index, line)| Some((*index, (*line.kinds.first()?)?, line)))
         .collect();
     if wanted.is_empty() {
         let warning = "no shapes of buses or trams that could be moved onto OpenStreetMap";
         report.warnings.push(warning.into());
         return Ok(());
     }
-    let points: Vec<&[LatLon]> = wanted.iter().map(|(l, _)| &lines[*l].points[..]).collect();
-    let networks = osm::load(path, plane, &points)?;
+    let shapes: Vec<&Line> = wanted.iter().map(|(line, ..)| &lines[*line]).collect();
+    let mut places = vec![("", LatLon(0.0, 0.0)); stops.list.len()];
+    for (id, index) in &stops.index {
+        if let Some(position) = stops.list[*index].position {
+            places[*index] = (id, position);
+        }
+    }
+    let networks = osm::load(path, plane, &shapes, &places)?;
     let followed: Vec<_> = wanted
         .par_iter()
-        .map(|(line, kind)| {
-            let followed = networks[kind].follow(&lines[*line].points, plane);
-            let line = Line::new(&followed.points, plane, tolerance);
-            (line, followed.on_m, followed.off_m)
+        .map(|(index, kind, line)| {
+            let (network, shape) = (&networks[kind], &lines[*index]);
+            let mut calls: BTreeSet<(usize, i64)> = BTreeSet::new();
+            for (_, stops) in &line.patterns {
+                let position = |stop| Some(network.stop(stop));
+                let against = |stop, heading| network.is_against(stop, heading);
+                let placed = place(shape, stops, position, against);
+                calls.extend(stops.iter().map(|(stop, _)| *stop).zip(placed.along));
+            }
+            let calls: Vec<_> = calls.into_iter().collect();
+            let names: Vec<&str> = line.names.iter().copied().collect();
+            let followed = network.follow(shape, &calls, &names, plane);
+            (Line::new(&followed.points, plane, tolerance), followed)
         })
         .collect();
     let mut metres: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
-    for ((index, kind), (line, on, off)) in wanted.into_iter().zip(followed) {
+    for ((index, kind, _), (line, followed)) in wanted.into_iter().zip(followed) {
         let name = match kind {
             Kind::Road => "road",
             Kind::Tram => "tram",
         };
+        let (on, off) = (followed.on_m, followed.off_m);
         let counts: &mut OsmCounts = report.osm.entry(name).or_default();
         counts.shapes += 1;
         counts.shapes_fully_moved += usize::from(off == 0.0);
+        counts.stops_with_known_place += followed.exact_stops;
+        counts.stops_missed += followed.missed_stops;
         let sums = metres.entry(name).or_default();
         *sums = (sums.0 + on + off, sums.1 + off);
         if let Some(line) = line {
