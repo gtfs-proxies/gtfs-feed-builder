@@ -80,8 +80,10 @@ gtfs-feed-builder --osm slaskie-latest.osm.pbf --config feed.toml --output feed.
 - Shapes are often too rough to tell a road from the one next to it. These hints decide:
   - **Stops.** The path passes the `stop_position` on the road that belongs to a stop. It is
     found by `gtfs:stop_id`, which has to match the feed's `stop_id`, either on the position
-    itself or on the platform that a route lists after it. An ID more than 100 m away from the
-    stop is ignored. Stops without a known position are served from the nearest road.
+    itself or on the platform that a route lists after it. Where the map has the feed's
+    `stop_code` in another tag, such as `ref`, name that tag as `stop_code_tag` in `feed.toml`.
+    A code that several stops share is not used, and neither is an ID or code more than 100 m
+    away from the stop. Stops without a known position are served from the nearest road.
   - **Doors.** They are on the right, so a stop belongs to the road and direction that have
     it on their right side. Where a line passes a stop twice, this also decides which time it
     stops there.
@@ -160,6 +162,9 @@ name_contains = "[tech]"
 [shapes]
 tolerance_m = 0.64            # how far a simplified shape may stray
 source_distance_unit_m = 1000 # the source's shape_dist_traveled is in kilometres
+
+[osm] # only for --osm
+stop_code_tag = "ref"         # the tag of stops and platforms that has the stop_code
 ```
 
 ## Development
