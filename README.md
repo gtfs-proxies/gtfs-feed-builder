@@ -93,9 +93,36 @@ gtfs-feed-builder --osm slaskie-latest.osm.pbf --config feed.toml --output feed.
 - Where no road is within about 20 m, or no track within about 45 m, the source's line is
   kept. The report counts these kilometres as `kilometres_kept`, and as `stops_missed` how
   many of the known stop positions a shape does not pass.
-- Other kinds of vehicles, and shapes that several kinds share, are left alone. Trips, times
-  and stops never change; the distances of stops along the shape are computed again.
+- Trains are described below. Other kinds of vehicles, and shapes that buses or trams share
+  with another kind, are left alone. Trips, times and stops never change; the distances of
+  stops along the shape are computed again.
 - The extract has to cover the whole feed. Outside of it, shapes are kept as they are.
+
+### Trains
+
+Railway feeds often have no shapes, or ones that only connect the stations. So trains
+(`route_type` 2 and 100 to 117) get the shortest way along the railway tracks from stop to
+stop, whether they have a shape or not:
+
+- Trains do not turn sharply, and they turn back only at a stop. They avoid yards, sidings and
+  industrial tracks, and keep to the right unless `railway:preferred_direction` says otherwise.
+- **A shape in the feed is a guide.** Tracks away from it count double, so it decides between
+  two lines even if it is drawn roughly. It is ignored if it only connects the stops.
+- A stop belongs to the tracks within 250 m. If one has none, or if the way to it is far
+  longer than the straight line, the trip keeps the shape it had, or none. Replacement buses
+  that the feed lists as trains are typical. The report counts them as `trips_without_way`
+  and lists `stops_without_track`.
+- New shapes are named after their first and last stop: `A-C`, `A-C~2`. If a shape of the feed
+  was the guide for several sequences of stops, the first keeps its ID.
+
+Trains often leave the area of one extract. Only the tracks are needed, so a small file can be
+made from larger ones with [osmium](https://osmcode.org/osmium-tool/):
+
+```
+osmium tags-filter poland-latest.osm.pbf w/railway=rail,light_rail,narrow_gauge -o rail.osm.pbf
+```
+
+### Licence
 
 The shapes are then data from OpenStreetMap, under the
 [ODbL](https://www.openstreetmap.org/copyright). The build adds "OpenStreetMap contributors"

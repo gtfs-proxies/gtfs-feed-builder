@@ -23,7 +23,7 @@ Options:
                           all have trips [default: 1]
   --today YYYY-MM-DD      Pretend it is this date [default: the current UTC date]
   --osm FILE              Move shapes onto the roads and tram tracks of this OpenStreetMap
-                          extract (.osm.pbf)
+                          extract (.osm.pbf), and give trains shapes along its railways
   --report FILE           Write a JSON report
   -h, --help              Show this help
   -V, --version           Show the version

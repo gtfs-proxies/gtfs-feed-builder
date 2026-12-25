@@ -6,6 +6,7 @@ mod check;
 mod config;
 mod merge;
 mod osm;
+mod rail;
 mod report;
 mod shapes;
 mod text;
@@ -33,7 +34,7 @@ pub struct Options {
     pub keep_past_days: u16,
     /// How many dates from `today` on must have trips.
     pub require_days: u16,
-    /// OpenStreetMap extract (`.osm.pbf`) whose roads and tram tracks the shapes should follow.
+    /// OpenStreetMap extract (`.osm.pbf`) whose roads and tracks the shapes should follow.
     pub osm: Option<PathBuf>,
 }
 

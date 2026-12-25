@@ -326,13 +326,13 @@ fn read_relation(
     }
 }
 
-type Cell = (i32, i32);
+pub type Cell = (i32, i32);
 
-fn cell(p: Xy, size: f64) -> Cell {
+pub fn cell(p: Xy, size: f64) -> Cell {
     ((p[0] / size).floor() as i32, (p[1] / size).floor() as i32)
 }
 
-fn around((x, y): Cell) -> impl Iterator<Item = Cell> {
+pub fn around((x, y): Cell) -> impl Iterator<Item = Cell> {
     (x - 1..=x + 1).flat_map(move |x| (y - 1..=y + 1).map(move |y| (x, y)))
 }
 
@@ -1139,7 +1139,7 @@ struct Layer {
 }
 
 /// An entry of the search queue; the cheapest one comes out first.
-struct Open(f64, usize);
+pub struct Open(pub f64, pub usize);
 
 impl Ord for Open {
     fn cmp(&self, other: &Self) -> Ordering {

@@ -18,7 +18,8 @@ use crate::archive::Table;
 use crate::calendar::{self, Day, Days, WEEKDAYS};
 use crate::config::Config;
 use crate::osm::{self, Kind, Network};
-use crate::report::{OsmCounts, Report};
+use crate::rail::{self, Guide};
+use crate::report::{OsmCounts, RailCounts, Report};
 use crate::shapes::{self, LatLon, Line, Plane, Xy};
 use crate::text::{clean, route_names};
 use crate::write::{Output, Rows};
@@ -636,8 +637,12 @@ fn geometry(
         .collect::<Result<_>>()?;
     report.shapes.source = raw.len();
     report.shapes.source_points = raw.iter().map(Vec::len).sum();
-    let latitudes = raw.iter().flatten().map(|p| p.0);
-    let plane = Plane::at(latitudes.sum::<f64>() / report.shapes.source_points.max(1) as f64);
+    let mut latitudes: Vec<f64> = raw.iter().flatten().map(|p| p.0).collect();
+    if latitudes.is_empty() {
+        let positions = stops.list.iter().filter_map(|stop| stop.position);
+        latitudes = positions.map(|p| p.0).collect();
+    }
+    let plane = Plane::at(latitudes.iter().sum::<f64>() / latitudes.len().max(1) as f64);
     let tolerance = config.shapes.tolerance_m;
     let built: Vec<Option<Line>> = raw
         .par_iter()
@@ -655,7 +660,7 @@ fn geometry(
             report.shapes.without_length += 1;
         }
     }
-    let (names, mut lines): (Vec<String>, Vec<Line>) = lines.into_iter().unzip();
+    let (mut names, mut lines): (Vec<String>, Vec<Line>) = lines.into_iter().unzip();
     let shared = shapes::share(&lines, tolerance);
 
     // Many trips have the same stops on the same line; place each combination once.
@@ -671,33 +676,34 @@ fn geometry(
             ))
         })
         .collect::<Result<_>>()?;
+    // The stops of a trip, or none if the position of one is unknown.
+    let served = |trip: &Trip| -> Result<Option<Served>> {
+        let (table, stop, sequence, hint) = layout[trip.source];
+        let mut calls = Vec::with_capacity(trip.found.calls);
+        rows_of(table, &trip.found.stop_rows, |row| {
+            if let Some(index) = stops.index.get(&*clean(&row[stop])) {
+                let hint = config.shapes.source_distance_unit_m.and_then(|unit| {
+                    let value = optional(row, hint).parse::<f64>().ok()?;
+                    Some((value * unit).round() as i64)
+                });
+                calls.push((sequence_of(row, sequence)?, *index, hint));
+            }
+            Ok(())
+        })?;
+        calls.sort_by_key(|call| call.0);
+        let located = calls
+            .iter()
+            .all(|call| stops.list[call.1].position.is_some());
+        let calls = calls.into_iter().map(|(_, stop, hint)| (stop, hint));
+        Ok(located.then(|| calls.collect()))
+    };
     let mut patterns: Vec<Option<Pattern>> = trips
         .par_iter()
         .map(|trip| {
             let Some(line) = trip.found.shape.as_ref().and_then(|s| position.get(s)) else {
                 return Ok(None);
             };
-            let (table, stop, sequence, hint) = layout[trip.source];
-            let mut calls = Vec::with_capacity(trip.found.calls);
-            rows_of(table, &trip.found.stop_rows, |row| {
-                if let Some(index) = stops.index.get(&*clean(&row[stop])) {
-                    let hint = config.shapes.source_distance_unit_m.and_then(|unit| {
-                        let value = optional(row, hint).parse::<f64>().ok()?;
-                        Some((value * unit).round() as i64)
-                    });
-                    calls.push((sequence_of(row, sequence)?, *index, hint));
-                }
-                Ok(())
-            })?;
-            calls.sort_by_key(|call| call.0);
-            let located = calls
-                .iter()
-                .all(|call| stops.list[call.1].position.is_some());
-            let calls = calls
-                .into_iter()
-                .map(|(_, stop, hint)| (stop, hint))
-                .collect();
-            Ok(located.then_some((shared[*line], calls)))
+            Ok(served(trip)?.map(|calls| (shared[*line], calls)))
         })
         .collect::<Result<_>>()?;
     let mut moved = Moved::default();
@@ -712,7 +718,46 @@ fn geometry(
             line.patterns.insert(pattern);
         }
         moved = follow_osm(path, &mut lines, &uses, stops, plane, tolerance, report)?;
+        let mut trains = Trains::new();
+        let mut on_rails = 0;
+        for (index, trip) in trips.iter().enumerate() {
+            if !rail::is_train(&routes.lines[&trip.found.route].1) {
+                continue;
+            }
+            on_rails += 1;
+            let (line, calls) = match &patterns[index] {
+                Some((line, calls)) => (Some(*line), Some(calls.clone())),
+                None => (None, served(trip)?),
+            };
+            if let Some(calls) = calls {
+                let stops = calls.into_iter().map(|(stop, _)| stop).collect();
+                trains.entry((line, stops)).or_default().push(index);
+            }
+        }
+        if report.osm.is_empty() && on_rails == 0 {
+            let warning = "no trains, and no shapes of buses or trams to move onto OpenStreetMap";
+            report.warnings.push(warning.into());
+        }
+        let mut unnamed = Vec::new();
+        if on_rails > 0 {
+            let ways = find_ways(path, &trains, stops, &lines, plane, tolerance, report)?;
+            let found = trains.values().zip(&ways).filter(|(_, way)| way.is_some());
+            let left = on_rails - found.map(|(trips, _)| trips.len()).sum::<usize>();
+            if left > 0 {
+                report.warnings.push(format!(
+                    "trains without a way along the tracks of OpenStreetMap, whose shapes were not changed: {left}"
+                ));
+            }
+            let counts = report.rail.get_or_insert_default();
+            (counts.trips, counts.trips_without_way) = (on_rails, left);
+            unnamed = use_ways(&trains, ways, stops, &mut names, &mut lines, &mut patterns);
+        }
         let again = shapes::share(&lines, tolerance);
+        for (line, name) in unnamed {
+            if again[line] == line {
+                names[line] = unique(&name, &mut taken);
+            }
+        }
         for pattern in patterns.iter_mut().flatten() {
             pattern.0 = again[pattern.0];
         }
@@ -770,8 +815,15 @@ fn geometry(
     })
 }
 
-/// A line, and the stops of a trip on it with the source's own distances in metres.
-type Pattern = (usize, Vec<(usize, Option<i64>)>);
+/// A line and the stops of a trip on it.
+type Pattern = (usize, Served);
+/// The stops of a trip with their distances along the line in metres, if they are known: the
+/// source's own, or those along the way of a train.
+type Served = Vec<(usize, Option<i64>)>;
+/// The trips by rail for each line, if they have one, and sequence of stops.
+type Trains = BTreeMap<(Option<usize>, Vec<usize>), Vec<usize>>;
+/// The way of a train along the tracks, with its stops.
+type Way = (Line, Served);
 
 fn place(
     line: &Line,
@@ -830,8 +882,6 @@ fn follow_osm(
         .filter_map(|(index, line)| Some((*index, (*line.kinds.first()?)?, line)))
         .collect();
     if wanted.is_empty() {
-        let warning = "no shapes of buses or trams that could be moved onto OpenStreetMap";
-        report.warnings.push(warning.into());
         return Ok(Moved::default());
     }
     let shapes: Vec<&Line> = wanted.iter().map(|(line, ..)| &lines[*line]).collect();
@@ -889,6 +939,121 @@ fn follow_osm(
         counts.kilometres_kept = (kept / 1000.0).round() as u64;
     }
     Ok(Moved { networks, kinds })
+}
+
+/// Find ways for trains along the tracks of an OpenStreetMap extract, in the order of
+/// `trains`. The lines that they have so far are only guides.
+fn find_ways(
+    path: &Path,
+    trains: &Trains,
+    stops: &Stops,
+    lines: &[Line],
+    plane: Plane,
+    tolerance: f64,
+    report: &mut Report,
+) -> Result<Vec<Option<Way>>> {
+    let served: BTreeSet<usize> = trains
+        .keys()
+        .flat_map(|(_, stops)| stops)
+        .copied()
+        .collect();
+    let places: Vec<(usize, LatLon)> = served
+        .iter()
+        .filter_map(|stop| Some((*stop, stops.list[*stop].position?)))
+        .collect();
+    let network = rail::load(path, plane, &places)?;
+    // If buses or trams were found in the file, it is the right one, and only has no railways.
+    ensure!(
+        !report.osm.is_empty() || served.iter().any(|stop| !network.is_far(*stop)),
+        "{} has no railway tracks near the stops of trains",
+        path.display()
+    );
+    let found: Vec<Option<(Way, f64)>> = trains
+        .par_iter()
+        .map(|((line, stops_of), _)| {
+            let positions = stops_of
+                .iter()
+                .filter_map(|stop| stops.list[*stop].position);
+            let positions: Vec<LatLon> = positions.collect();
+            let guide = line.and_then(|line| Guide::new(&lines[line].points, &positions, plane));
+            let course = network.follow(stops_of, guide.as_ref())?;
+            let along = course
+                .along
+                .iter()
+                .map(|metres| Some(metres.round() as i64));
+            let line = Line::new(&course.points, plane, tolerance)?;
+            let served = stops_of.iter().copied().zip(along).collect();
+            Some(((line, served), course.away_m))
+        })
+        .collect();
+    let metres = |(line, _): &Way| line.along[line.along.len() - 1] as f64 / 100.0;
+    let sum = |values: &dyn Fn(&(Way, f64)) -> f64| {
+        (found.iter().flatten().map(values).sum::<f64>() / 1000.0).round() as u64
+    };
+    let far = stops
+        .index
+        .iter()
+        .filter(|(_, index)| served.contains(index) && network.is_far(**index));
+    let mut far: Vec<String> = far.map(|(id, _)| id.clone()).collect();
+    far.sort_unstable();
+    report.rail = Some(RailCounts {
+        stop_patterns: found.len(),
+        stop_patterns_without_way: found.iter().filter(|way| way.is_none()).count(),
+        kilometres: sum(&|(way, _)| metres(way)),
+        kilometres_away_from_shape: sum(&|(_, away)| *away),
+        stops_without_track: far,
+        ..RailCounts::default()
+    });
+    Ok(found.into_iter().map(|way| Some(way?.0)).collect())
+}
+
+/// Let trains use the ways that were found for them. A line is replaced by the first way that
+/// it was the guide for, unless other trips still need it; all other ways are added. Returns
+/// those that need an ID of their own, with the one that they should get if it is free.
+fn use_ways(
+    trains: &Trains,
+    ways: Vec<Option<Way>>,
+    stops: &Stops,
+    names: &mut Vec<String>,
+    lines: &mut Vec<Line>,
+    patterns: &mut [Option<Pattern>],
+) -> Vec<(usize, String)> {
+    let mut ids = vec![""; stops.list.len()];
+    for (id, index) in &stops.index {
+        ids[*index] = id;
+    }
+    for (trips, _) in trains.values().zip(&ways).filter(|(_, way)| way.is_some()) {
+        for trip in trips {
+            patterns[*trip] = None;
+        }
+    }
+    let mut needed: HashSet<usize> = patterns.iter().flatten().map(|p| p.0).collect();
+    let mut unnamed = Vec::new();
+    for (((guide, calls), trips), way) in trains.iter().zip(ways) {
+        let Some((line, served)) = way else {
+            continue;
+        };
+        let index = match guide {
+            Some(guide) if needed.insert(*guide) => {
+                lines[*guide] = line;
+                *guide
+            }
+            _ => {
+                let name = match guide {
+                    Some(guide) => names[*guide].clone(),
+                    None => format!("{}-{}", ids[calls[0]], ids[calls[calls.len() - 1]]),
+                };
+                unnamed.push((lines.len(), name));
+                names.push(String::new());
+                lines.push(line);
+                lines.len() - 1
+            }
+        };
+        for trip in trips {
+            patterns[*trip] = Some((index, served.clone()));
+        }
+    }
+    unnamed
 }
 
 fn sequence_of(row: &StringRecord, column: usize) -> Result<u32> {
@@ -976,7 +1141,13 @@ fn write_trips(
     services: &BTreeMap<(String, Days), String>,
     geometry: &Geometry,
 ) -> Result<Output> {
-    let layout = Layout::new(sources, "trips.txt", config, &[]);
+    // Trains can have shapes even if the archives have none.
+    let extra: &[&str] = if geometry.lines.is_empty() {
+        &[]
+    } else {
+        &["shape_id"]
+    };
+    let layout = Layout::new(sources, "trips.txt", config, extra);
     let id = layout.column("trip_id").context("trips.txt: no trip_id")?;
     let service = layout
         .column("service_id")
