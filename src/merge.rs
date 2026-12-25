@@ -522,19 +522,23 @@ impl Layout {
 struct Present {
     routes: HashSet<String>,
     stops: HashSet<String>,
+    /// `None` if a route does not name its agency, so that any of them could be in use.
+    agencies: Option<HashSet<String>>,
 }
 
-/// Which columns of a layout refer to routes and stops.
+/// Which columns of a layout refer to routes and stops, and to the agency in `agency.txt`.
 struct References {
     route: Option<usize>,
     stop: Option<usize>,
+    agency: Option<usize>,
 }
 
 impl References {
-    fn new(layout: &Layout) -> Self {
+    fn new(layout: &Layout, table: &str) -> Self {
         Self {
             route: layout.column("route_id"),
             stop: layout.column("stop_id"),
+            agency: layout.column("agency_id").filter(|_| table == "agency.txt"),
         }
     }
 
@@ -542,8 +546,50 @@ impl References {
         let ok = |column: Option<usize>, ids: &HashSet<String>| {
             column.is_none_or(|c| fields[c].is_empty() || ids.contains(&*fields[c]))
         };
-        ok(self.route, &present.routes) && ok(self.stop, &present.stops)
+        ok(self.route, &present.routes)
+            && ok(self.stop, &present.stops)
+            && present
+                .agencies
+                .as_ref()
+                .is_none_or(|ids| ok(self.agency, ids))
     }
+}
+
+/// The agencies of the routes in the feed, and those that any other table names. `None` if a
+/// route does not name its agency.
+fn agencies_in_use(
+    sources: &[Source],
+    routes: &Routes,
+    routes_in_use: &HashSet<String>,
+) -> Result<Option<HashSet<String>>> {
+    let mut agencies = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut unclear = false;
+    for (index, source) in sources.iter().enumerate() {
+        for (name, table) in &source.tables {
+            let agency = table.column("agency_id");
+            if name == "routes.txt" {
+                let id = table.require("route_id")?;
+                table.for_each(|_, row| {
+                    let mut route = clean(&row[id]);
+                    routes.rename(index, &mut route);
+                    // Only the newest row of a route is written.
+                    if routes_in_use.contains(&*route) && seen.insert(route.into_owned()) {
+                        let agency = optional(row, agency);
+                        unclear |= agency.is_empty();
+                        agencies.insert(agency.into_owned());
+                    }
+                    Ok(())
+                })?;
+            } else if name != "agency.txt" && agency.is_some() {
+                table.for_each(|_, row| {
+                    agencies.insert(optional(row, agency).into_owned());
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok((!unclear).then_some(agencies))
 }
 
 /// Visit the rows of one trip in one source.
@@ -1380,7 +1426,7 @@ fn copy_trip_table(
     let id = layout
         .column("trip_id")
         .with_context(|| format!("{name}: no trip_id"))?;
-    let references = References::new(&layout);
+    let references = References::new(&layout, name);
     let groups: ShapeRows = sources
         .par_iter()
         .map(|source| match source.tables.get(name) {
@@ -1423,7 +1469,7 @@ fn copy_keyed_table(
     present: &Present,
 ) -> Result<Copied> {
     let layout = Layout::new(sources, name, config, &[]);
-    let references = References::new(&layout);
+    let references = References::new(&layout, name);
     let service = layout.column("service_id");
     let key = key_columns(name, config);
     let warning = key.is_none().then(|| {
@@ -1580,8 +1626,10 @@ pub fn merge(
             report.moved_stops.len()
         ));
     }
+    let routes_in_use = trips.iter().map(|trip| trip.found.route.clone()).collect();
     let present = Present {
-        routes: trips.iter().map(|trip| trip.found.route.clone()).collect(),
+        agencies: agencies_in_use(sources, &routes, &routes_in_use)?,
+        routes: routes_in_use,
         stops: used,
     };
 

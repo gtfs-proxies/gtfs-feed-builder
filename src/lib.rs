@@ -136,6 +136,11 @@ pub fn build(options: &Options, config: &Config) -> Result<Report> {
         .collect();
     let from = Day(options.today.0 - i32::from(options.keep_past_days));
     let chosen = calendar::choose_archives(&covered, from);
+    ensure!(
+        !chosen.is_empty(),
+        "no archive has trips on {} or later",
+        from.iso()
+    );
     let listed = most_trips(&candidates, from);
 
     let mut report = Report {

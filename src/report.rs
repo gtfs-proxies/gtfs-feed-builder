@@ -30,7 +30,7 @@ pub struct Report {
     pub rail: Option<RailCounts>,
     pub stop_patterns: usize,
     pub stop_patterns_far_from_shape: usize,
-    /// Rows about stops, routes or services that are not in the feed.
+    /// Rows about stops, routes, services or agencies that are not in the feed.
     pub rows_left_out: BTreeMap<String, usize>,
     /// Rows written, by table.
     pub tables: BTreeMap<String, usize>,

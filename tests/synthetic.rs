@@ -872,6 +872,55 @@ fn past_days_are_kept_as_asked_and_expired_data_is_removed() {
 }
 
 #[test]
+fn archives_that_are_all_expired_are_named_as_the_reason() {
+    let expired = archive("schedule_1.zip")
+        .service("4", DAILY, "20261220", "20261227")
+        .trip("T1", "4", 6, ABC);
+
+    let error = bench("2026-12-28").error(&[expired]);
+
+    assert!(
+        error.contains("no archive has trips on 2026-12-28 or later"),
+        "{error}"
+    );
+}
+
+#[test]
+fn agencies_that_nothing_refers_to_are_left_out() {
+    let routes = "route_id,agency_id,route_short_name,route_long_name,route_desc,route_type\n";
+    // Route R1 moves from agency 2 to agency 1, R9 has no trips, and only a fare names 3.
+    let old = archive("schedule_1.zip")
+        .append("agency.txt", "2,Dawny\n3,Bilety\n4,<--->\n")
+        .table(
+            "routes.txt",
+            &format!("{routes}R1,2,1,Linia,,3\nR9,4,9,Stara,,3\n"),
+        )
+        .table("fare_attributes.txt", "fare_id,price,agency_id\nF,1,3\n")
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    let new = archive("schedule_2.zip")
+        .service("4", DAILY, "20261229", "20261229")
+        .trip("T1", "4", 6, ABC);
+    let bench = bench("2026-12-28");
+
+    let feed = bench.build(&[old.clone(), new.clone()]).unwrap();
+    assert_eq!(
+        feed.values("routes.txt", &["route_id", "agency_id"]),
+        ["R1 1"]
+    );
+    assert_eq!(feed.values("agency.txt", &["agency_id"]), ["1", "3"]);
+    assert_eq!(feed.report.rows_left_out["agency.txt"], 2);
+
+    // A route that does not name its agency could belong to any of them.
+    let unclear = new.table("routes.txt", &format!("{routes}R1,,1,Linia,,3\n"));
+    let feed = bench.build(&[old, unclear]).unwrap();
+    assert_eq!(
+        feed.values("agency.txt", &["agency_id"]),
+        ["1", "2", "3", "4"]
+    );
+}
+
+#[test]
 fn an_archive_without_trips_does_not_claim_its_dates() {
     let full = archive("schedule_1.zip")
         .service("4", DAILY, "20261228", "20261229")
@@ -1097,6 +1146,13 @@ fn the_independent_checker_tells_good_feeds_from_bad_ones() {
     let (status, output) = check();
     assert_eq!(status, Some(1), "{output}");
     assert!(output.contains("different stops or times"), "{output}");
+
+    // Not every source has blocks or directions.
+    let trips = "route_id,service_id,trip_id,trip_headsign\nR1,4,T1,Gamma\n";
+    let [old, new] = archives.clone().map(|a| a.table("trips.txt", trips));
+    bench.build(&[old, new]).unwrap();
+    let (status, output) = check();
+    assert_eq!(status, Some(0), "{output}");
 
     // Two lines with one ID are fine as long as each trip is on the right one.
     let [old, new] = archives_reusing_a_route_id();
