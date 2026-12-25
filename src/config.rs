@@ -23,6 +23,8 @@ pub struct Config {
     pub drop_columns: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub shapes: Shapes,
+    #[serde(default)]
+    pub osm: Osm,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +81,15 @@ pub struct Shapes {
     /// Metres per unit of the source's `stop_times.shape_dist_traveled`. The values
     /// only guide which pass of a loop a stop belongs to. Leave out if they are unusable.
     pub source_distance_unit_m: Option<f64>,
+}
+
+/// How to read OpenStreetMap, which is only used with `--osm`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Osm {
+    /// The tag of stops in the map that has the feed's `stop_code`, such as `ref`. Stops are
+    /// always found by `gtfs:stop_id`.
+    pub stop_code_tag: Option<String>,
 }
 
 impl Default for Shapes {

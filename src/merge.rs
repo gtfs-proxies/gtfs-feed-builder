@@ -17,7 +17,7 @@ use crate::Options;
 use crate::archive::Table;
 use crate::calendar::{self, Day, Days, WEEKDAYS};
 use crate::config::Config;
-use crate::osm::{self, Kind, Network};
+use crate::osm::{self, Kind, Network, Place};
 use crate::rail::{self, Guide};
 use crate::report::{OsmCounts, RailCounts, Report};
 use crate::shapes::{self, LatLon, Line, Plane, Xy};
@@ -98,6 +98,7 @@ struct Stop {
     /// Largest distance in metres to the stop's position in an older source.
     moved: f64,
     parent: String,
+    code: String,
 }
 
 struct Stops {
@@ -262,6 +263,7 @@ fn read_stops(sources: &[Source], config: &Config) -> Result<Stops> {
                 position,
                 moved: 0.0,
                 parent: optional(row, parent).into_owned(),
+                code: code.into_owned(),
             });
             Ok(())
         })?;
@@ -763,7 +765,7 @@ fn geometry(
             line.names.insert(name);
             line.patterns.insert(pattern);
         }
-        moved = follow_osm(path, &mut lines, &uses, stops, plane, tolerance, report)?;
+        moved = follow_osm(path, &mut lines, &uses, stops, plane, config, report)?;
         let mut trains = Trains::new();
         let mut on_rails = 0;
         for (index, trip) in trips.iter().enumerate() {
@@ -919,7 +921,7 @@ fn follow_osm(
     uses: &BTreeMap<usize, Use>,
     stops: &Stops,
     plane: Plane,
-    tolerance: f64,
+    config: &Config,
     report: &mut Report,
 ) -> Result<Moved> {
     let wanted: Vec<(usize, Kind, &Use)> = uses
@@ -931,13 +933,16 @@ fn follow_osm(
         return Ok(Moved::default());
     }
     let shapes: Vec<&Line> = wanted.iter().map(|(line, ..)| &lines[*line]).collect();
-    let mut places = vec![("", LatLon(0.0, 0.0)); stops.list.len()];
+    let mut places = vec![Place::default(); stops.list.len()];
     for (id, index) in &stops.index {
-        if let Some(position) = stops.list[*index].position {
-            places[*index] = (id, position);
+        let stop = &stops.list[*index];
+        if let Some(point) = stop.position {
+            let code = &stop.code;
+            places[*index] = Place { id, code, point };
         }
     }
-    let networks = osm::load(path, plane, &shapes, &places)?;
+    let code_tag = config.osm.stop_code_tag.as_deref();
+    let networks = osm::load(path, plane, &shapes, &places, code_tag)?;
     let followed: Vec<_> = wanted
         .par_iter()
         .map(|(index, kind, line)| {
@@ -952,7 +957,8 @@ fn follow_osm(
             let calls: Vec<_> = calls.into_iter().collect();
             let names: Vec<&str> = line.names.iter().copied().collect();
             let followed = network.follow(shape, &calls, &names, plane);
-            (Line::new(&followed.points, plane, tolerance), followed)
+            let line = Line::new(&followed.points, plane, config.shapes.tolerance_m);
+            (line, followed)
         })
         .collect();
     let mut kinds = HashMap::new();

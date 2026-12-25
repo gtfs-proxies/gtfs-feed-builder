@@ -1323,6 +1323,47 @@ fn stops_and_routes_of_openstreetmap_show_which_road_a_bus_takes() {
 }
 
 #[test]
+fn stops_can_be_found_in_openstreetmap_by_their_code() {
+    let source = archive("20261228_a.zip")
+        .service("1", DAILY, "20261228", "20261228")
+        .trip("T1", "1", 6, ABC);
+    // Buses stop at point 3. The platform next to it has the code of stop B.
+    let street = [
+        (50.25, 18.99),
+        (50.25, 19.005),
+        (50.25, 19.01),
+        (50.25, 19.03),
+    ];
+    let platform = [(50.24985, 19.0099), (50.24985, 19.0101)];
+    let ways: [OsmWay; 2] = [
+        (&[("highway", "tertiary")], &street),
+        (
+            &[("public_transport", "platform"), ("ref", "9; 2")],
+            &platform,
+        ),
+    ];
+    let route: OsmRelation = (
+        &[("type", "route"), ("route", "bus"), ("ref", "1")],
+        &[(0, 3, "stop"), (1, 2, "platform"), (1, 1, "")],
+    );
+    let known = |config: &str, source: &Archive| {
+        let mut bench = bench("2026-12-28").osm_with_stops(&ways, &[3], &[route]);
+        bench.config += config;
+        let feed = bench.build(std::slice::from_ref(source)).unwrap();
+        feed.report.osm["road"].stops_with_known_place
+    };
+    let by_code = "[osm]\nstop_code_tag = \"ref\"\n";
+    assert_eq!(known(by_code, &source), 1);
+    assert_eq!(known("", &source), 0);
+
+    // If stops share a code, it does not tell which of them this is.
+    let shared = source
+        .append("stops.txt", "D,2,Beta,50.2501,19.01\n")
+        .append("stop_times.txt", "T1,06:20:00,06:20:00,D,9,0,0,\n");
+    assert_eq!(known(by_code, &shared), 0);
+}
+
+#[test]
 fn a_stop_on_the_other_side_of_the_street_is_served_on_the_way_back() {
     // The trip drives past B to the turning point and stops there on the way back.
     let source = archive("20261228_a.zip")
