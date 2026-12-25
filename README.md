@@ -42,7 +42,7 @@ The build fails, and leaves an existing output file alone, if:
    times, headsigns or block do. Routes differ if their number or type does, but not if only
    the long name or description does.
 5. **For other tables, the newest row wins.** Rows about trips, stops, routes or services that
-   are no longer in the feed are left out.
+   are no longer in the feed are left out, and so are agencies that nothing refers to.
 
 Stops always get their newest position. The report lists those that were more than 100 m away
 in an older archive as `moved_stops`: a stop may have moved, or its ID may have been reused.

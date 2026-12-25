@@ -113,7 +113,7 @@ def read_distances(path):
             if at <= last.get(shape, -1):
                 problems["shape points without increasing distance"] += 1
             length[shape] = last[shape] = at
-        trips = {row["trip_id"]: row["shape_id"] for row in rows(archive, "trips.txt")}
+        trips = {row["trip_id"]: row.get("shape_id", "") for row in rows(archive, "trips.txt")}
         used = set(trips.values()) - {""}
         problems["trips with a missing shape"] = len(used - length.keys())
         problems["shapes that no trip uses"] = len(length.keys() - used)
@@ -237,7 +237,7 @@ def main():
                 if lines.get(route) != source_lines.get(source_route):
                     problems["trips on another line"] += 1
                 for column in ("trip_headsign", "direction_id", "block_id"):
-                    if trips[name][column] != clean(expected[trip][column]):
+                    if trips[name].get(column, "") != clean(expected[trip].get(column, "")):
                         problems[f"trips with a different {column}"] += 1
             print(f"{day} {day:%a}: {len(actual):6} trips, {len(expected):6} expected"
                   + (f" from {archives[chosen[day]].name}" if day in chosen else ""))
@@ -252,8 +252,18 @@ def main():
             stops = {row["stop_id"] for row in rows(archive, "stops.txt")}
             routes = {row["route_id"] for row in rows(archive, "routes.txt")}
             repeated = Counter(row["service_id"] for row in rows(archive, "calendar.txt"))
+            agencies = {row["agency_id"] for row in rows(archive, "agency.txt")}
+            route_agencies = [row.get("agency_id", "") for row in rows(archive, "routes.txt")]
+            named = {row.get("agency_id", "") for table in archive.namelist()
+                     if table not in ("agency.txt", "routes.txt", "stop_times.txt", "shapes.txt")
+                     for row in rows(archive, table)}
         problems["services with several calendar rows"] = sum(n > 1 for n in repeated.values())
         problems["trips on an unknown route"] = sum(t["route_id"] not in routes for t in trips.values())
+        problems["routes of an unknown agency"] = sum(
+            agency not in agencies for agency in route_agencies if agency)
+        if all(route_agencies):  # otherwise any agency could be in use
+            problems["agencies that nothing refers to"] = len(
+                agencies - set(route_agencies) - named)
         problems["trips without calls"] = len(trips.keys() - calls.keys())
         problems.update(distances.get())
 
