@@ -13,6 +13,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::iter;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -247,20 +248,20 @@ struct Marker {
     object: Object,
     /// The IDs that the stop has in GTFS feeds.
     ids: Vec<String>,
-    /// The codes that the stop has in GTFS feeds.
-    codes: Vec<String>,
+    /// The codes that the stop has in GTFS feeds, by tag, the most important tag first.
+    codes: Vec<Vec<String>>,
     /// Whether this is where the vehicle stops, not where passengers wait.
     on_road: bool,
     /// The nodes around a platform that is drawn as a way.
     outline: Vec<i64>,
 }
 
-/// `code_tag` is the tag that has the `stop_code`, if any.
+/// `code_tags` are the tags that have the `stop_code`, if any, the most important first.
 fn read_marker(
     object: Object,
     outline: Vec<i64>,
     tags: &HashMap<&str, &str>,
-    code_tag: Option<&str>,
+    code_tags: &[String],
 ) -> Option<Marker> {
     let on_road = tags.get("public_transport") == Some(&"stop_position");
     let list = |tag: &str| -> Vec<String> {
@@ -276,8 +277,12 @@ fn read_marker(
     ]
     .iter()
     .any(|(key, kinds)| tags.get(key).is_some_and(|kind| kinds.contains(kind)));
-    let codes = code_tag.filter(|_| is_stop).map(list).unwrap_or_default();
-    (on_road || !ids.is_empty() || !codes.is_empty()).then_some(Marker {
+    let codes: Vec<Vec<String>> = match is_stop {
+        true => code_tags.iter().map(|tag| list(tag)).collect(),
+        false => vec![],
+    };
+    let is_named = !ids.is_empty() || codes.iter().any(|codes| !codes.is_empty());
+    (on_road || is_named).then_some(Marker {
         object,
         ids,
         codes,
@@ -1034,8 +1039,20 @@ pub struct Followed {
     pub missed_stops: usize,
 }
 
+/// What the map has for a stop, found by the same tag.
+#[derive(Default)]
+struct Marked {
+    on_road: Vec<Xy>,
+    platforms: Vec<(Object, Xy)>,
+}
+
 /// Find the stops of the feed in the map. A platform and the place on the road next to it are
 /// connected by the routes, which list the two after each other.
+///
+/// `gtfs:stop_id` is the most important tag, and the tags with codes follow in their order.
+/// For a stop or platform in the map, the first tag that names a stop of the feed near it
+/// counts. For a stop of the feed, what was found by a less important tag is only used if
+/// there is nothing better.
 fn find_stops(
     map: &Map,
     routes: &[&Route],
@@ -1061,7 +1078,7 @@ fn find_stops(
             .or_insert(Some(number));
     }
     codes.remove("");
-    let mut platforms: BTreeMap<usize, Vec<(Object, Xy)>> = BTreeMap::new();
+    let mut marked: BTreeMap<usize, BTreeMap<usize, Marked>> = BTreeMap::new();
     for marker in &map.markers {
         let outline = match marker.object {
             Object::Node(id) => vec![id],
@@ -1079,25 +1096,31 @@ fn find_stops(
             .iter()
             .fold([0.0; 2], |s, p| [s[0] + p[0], s[1] + p[1]]);
         let middle = sum.map(|s| s / points.len() as f64);
-        let by_id = marker.ids.iter().filter_map(|id| numbers.get(id.as_str()));
-        let by_code = marker
-            .codes
-            .iter()
-            .filter_map(|code| codes.get(code.as_str())?.as_ref());
-        let meant: BTreeSet<&usize> = by_id.chain(by_code).collect();
+        let is_near =
+            |stop: &usize| distance(middle, plane.project(stops[*stop].point)) <= SAME_STOP_M;
+        let by_id = |id: &String| numbers.get(id.as_str()).copied();
+        let by_code = |code: &String| *codes.get(code.as_str())?;
+        let meant = iter::once(marker.ids.iter().filter_map(by_id).collect())
+            .chain(
+                marker
+                    .codes
+                    .iter()
+                    .map(|tag| tag.iter().filter_map(by_code).collect()),
+            )
+            .map(|stops: BTreeSet<usize>| stops.into_iter().filter(is_near).collect())
+            .enumerate()
+            .find(|(_, stops): &(usize, Vec<usize>)| !stops.is_empty());
+        let Some((tag, meant)) = meant else {
+            continue;
+        };
         for stop in meant {
-            if distance(middle, plane.project(stops[*stop].point)) > SAME_STOP_M {
-                continue;
-            }
+            let marked = marked.entry(stop).or_default().entry(tag).or_default();
             if !marker.on_road {
-                platforms
-                    .entry(*stop)
-                    .or_default()
-                    .push((marker.object, middle));
+                marked.platforms.push((marker.object, middle));
             } else if let Object::Node(id) = marker.object
                 && known.contains_key(&id)
             {
-                found[*stop].on_road.push(middle);
+                marked.on_road.push(middle);
             }
         }
     }
@@ -1125,13 +1148,12 @@ fn find_stops(
             }
         }
     }
-    for (stop, platforms) in platforms {
-        found[stop].platform = platforms[0].1;
-        if !found[stop].on_road.is_empty() {
-            continue;
+    let on_road = |marked: Marked| {
+        if !marked.on_road.is_empty() {
+            return marked.on_road;
         }
         let mut votes: BTreeMap<i64, usize> = BTreeMap::new();
-        for (object, middle) in &platforms {
+        for (object, middle) in &marked.platforms {
             for (node, count) in pairs.get(object).into_iter().flatten() {
                 if distance(vertices[known[node]].1, *middle) <= PLATFORM_ROAD_M {
                     *votes.entry(*node).or_default() += count;
@@ -1139,9 +1161,15 @@ fn find_stops(
             }
         }
         // The one that most routes agree on; `max_by_key` alone would take the last of equals.
-        if let Some((node, _)) = votes.into_iter().rev().max_by_key(|(_, count)| *count) {
-            found[stop].on_road.push(vertices[known[&node]].1);
+        let best = votes.into_iter().rev().max_by_key(|(_, count)| *count);
+        Vec::from_iter(best.map(|(node, _)| vertices[known[&node]].1))
+    };
+    for (stop, by_tag) in marked {
+        if let Some((_, middle)) = by_tag.values().flat_map(|marked| &marked.platforms).next() {
+            found[stop].platform = *middle;
         }
+        let mut places = by_tag.into_values().map(on_road);
+        found[stop].on_road = places.find(|places| !places.is_empty()).unwrap_or_default();
     }
     found
 }
@@ -1241,7 +1269,7 @@ struct Found {
 /// Read a `.osm.pbf` file: the nodes that are wanted, and all roads, tracks, stops and routes.
 fn read(
     path: &Path,
-    code_tag: Option<&str>,
+    code_tags: &[String],
     wanted: impl Fn(i64, LatLon) -> bool + Sync,
 ) -> Result<Found> {
     let node = |id: i64, lat: f64, lon: f64, tags: HashMap<&str, &str>| {
@@ -1251,7 +1279,7 @@ fn read(
         }
         Found {
             nodes: vec![(id, point)],
-            markers: Vec::from_iter(read_marker(Object::Node(id), vec![], &tags, code_tag)),
+            markers: Vec::from_iter(read_marker(Object::Node(id), vec![], &tags, code_tags)),
             ..Found::default()
         }
     };
@@ -1264,7 +1292,7 @@ fn read(
                 Element::DenseNode(n) => node(n.id(), n.lat(), n.lon(), n.tags().collect()),
                 Element::Way(way) => {
                     let (id, tags) = (way.id(), way.tags().collect());
-                    let marker = read_marker(Object::Way(id), vec![], &tags, code_tag);
+                    let marker = read_marker(Object::Way(id), vec![], &tags, code_tags);
                     let nodes: Vec<i64> = way.refs().collect();
                     Found {
                         ways: read_way(id, &nodes, &tags),
@@ -1304,13 +1332,13 @@ fn read(
 }
 
 /// Read the roads and tracks near the given lines from a `.osm.pbf` file, and find the stops
-/// there. `code_tag` is the tag that has their `stop_code`, if any.
+/// there. `code_tags` are the tags that have their `stop_code`, the most important first.
 pub fn load(
     path: &Path,
     plane: Plane,
     lines: &[&Line],
     stops: &[Place],
-    code_tag: Option<&str>,
+    code_tags: &[String],
 ) -> Result<HashMap<Kind, Network>> {
     let crossed: HashSet<Cell> = lines
         .par_iter()
@@ -1318,7 +1346,7 @@ pub fn load(
         .map(|(_, p)| cell(p, CELL_M))
         .collect();
     let near: HashSet<Cell> = crossed.into_iter().flat_map(around).collect();
-    let found = read(path, code_tag, |_, point| {
+    let found = read(path, code_tags, |_, point| {
         near.contains(&cell(plane.project(point), CELL_M))
     })?;
     let mut map = Map {
@@ -1350,7 +1378,7 @@ pub fn load(
         .collect();
     if !far.is_empty() {
         map.nodes
-            .extend(read(path, code_tag, |id, _| far.contains(&id))?.nodes);
+            .extend(read(path, code_tags, |id, _| far.contains(&id))?.nodes);
     }
     let networks: HashMap<Kind, Network> = [Kind::Road, Kind::Tram]
         .into_par_iter()
@@ -1421,7 +1449,7 @@ mod tests {
         add(&mut map);
         let place = |(id, p): &(&'static str, _)| Place {
             id,
-            code: "",
+            code: id,
             point: at(*p),
         };
         let stops: Vec<Place> = stops.iter().map(place).collect();
@@ -1576,12 +1604,12 @@ mod tests {
     ];
 
     fn platform(object: Object, id: &str) -> Marker {
-        read_marker(object, vec![], &HashMap::from([("gtfs:stop_id", id)]), None).unwrap()
+        read_marker(object, vec![], &HashMap::from([("gtfs:stop_id", id)]), &[]).unwrap()
     }
 
     fn stop_position(point: (f64, f64)) -> Marker {
         let tags = HashMap::from([("public_transport", "stop_position")]);
-        read_marker(Object::Node(node(point)), vec![], &tags, None).unwrap()
+        read_marker(Object::Node(node(point)), vec![], &tags, &[]).unwrap()
     }
 
     fn route(line: &str, members: &[(Object, &str)]) -> Route {
@@ -1617,18 +1645,111 @@ mod tests {
 
     #[test]
     fn only_stops_have_stop_codes() {
-        let codes = |tags: &[(&str, &str)], code_tag| {
+        let codes = |tags: &[(&str, &str)], code_tags: &[&str]| {
             let tags = tags.iter().copied().collect();
-            read_marker(Object::Way(1), vec![], &tags, code_tag).map(|marker| marker.codes)
+            let code_tags: Vec<String> = code_tags.iter().map(|tag| (*tag).to_owned()).collect();
+            read_marker(Object::Way(1), vec![], &tags, &code_tags).map(|marker| marker.codes)
         };
         let platform = [("highway", "bus_stop"), ("ref", "10101; 10102")];
         let both = vec!["10101".to_owned(), "10102".to_owned()];
-        assert_eq!(codes(&platform, Some("ref")), Some(both));
-        assert_eq!(codes(&platform, None), None);
-        assert_eq!(
-            codes(&[("highway", "trunk"), ("ref", "5")], Some("ref")),
-            None
-        );
+        assert_eq!(codes(&platform, &["ref"]), Some(vec![both.clone()]));
+        assert_eq!(codes(&platform, &["code", "ref"]), Some(vec![vec![], both]));
+        assert_eq!(codes(&platform, &["code"]), None);
+        assert_eq!(codes(&platform, &[]), None);
+        assert_eq!(codes(&[("highway", "trunk"), ("ref", "5")], &["ref"]), None);
+    }
+
+    #[test]
+    fn the_first_tag_with_a_stop_nearby_counts() {
+        // Stops 7 and 8 are next to each other on the same street, and 9 is far away.
+        let stops = [
+            ("7", (100.0, 2.0)),
+            ("8", (150.0, 2.0)),
+            ("9", (900.0, 2.0)),
+        ];
+        let street: [Drawn; 1] = [(
+            &[("highway", "tertiary")],
+            &[
+                (0.0, 0.0),
+                (100.0, 0.0),
+                (120.0, 0.0),
+                (150.0, 0.0),
+                (1000.0, 0.0),
+            ],
+        )];
+        let tags = ["first", "second"].map(str::to_owned);
+        // Whether 7, 8 and 9 have a place on the road, and the metres east of 7 if it has one.
+        let places = |positions: &[(f64, &[(&str, &str)])]| {
+            let add = |map: &mut Map| {
+                for (x, codes) in positions {
+                    let mut all = HashMap::from([("public_transport", "stop_position")]);
+                    all.extend(codes.iter().copied());
+                    let object = Object::Node(node((*x, 0.0)));
+                    map.markers.extend(read_marker(object, vec![], &all, &tags));
+                }
+            };
+            let network = network_with(Kind::Road, &street, add, &stops);
+            let origin = Plane::at(LAT).project(at((0.0, 0.0)));
+            let east = |p: &Xy| (p[0] - origin[0]).round() as i32;
+            let known = [0, 1, 2].map(|stop| network.is_exact(stop));
+            let seven: Vec<i32> = network.stops[0].on_road.iter().map(east).collect();
+            (known, seven)
+        };
+
+        // The second tag is used where the first is missing,
+        let (known, seven) = places(&[(100.0, &[("first", "7")]), (150.0, &[("second", "8")])]);
+        assert_eq!((known, seven), ([true, true, false], vec![100]));
+        // or has a code that the feed does not have, or one of a stop somewhere else.
+        for useless in ["1", "9", ""] {
+            let (known, _) = places(&[(100.0, &[("first", useless), ("second", "7")])]);
+            assert_eq!(known, [true, false, false], "{useless}");
+        }
+        // Otherwise the first decides what this is,
+        let (known, _) = places(&[(120.0, &[("first", "7"), ("second", "8")])]);
+        assert_eq!(known, [true, false, false]);
+        // and which of two places is the right one, but `gtfs:stop_id` is better than both.
+        let mut claims: Vec<(f64, &[(&str, &str)])> =
+            vec![(100.0, &[("second", "7")]), (120.0, &[("first", "7")])];
+        assert_eq!(places(&claims).1, [120]);
+        claims.push((150.0, &[("gtfs:stop_id", "7"), ("first", "8")]));
+        assert_eq!(places(&claims), ([true, false, false], vec![150]));
+    }
+
+    #[test]
+    fn a_platform_by_a_better_tag_is_followed_to_the_road_first() {
+        let street: [Drawn; 1] = [(
+            &[("highway", "tertiary")],
+            &[(0.0, 0.0), (100.0, 0.0), (120.0, 0.0), (300.0, 0.0)],
+        )];
+        let tags = ["first", "second"].map(str::to_owned);
+        let sign = Object::Node(node((120.0, -4.0)));
+        let on_road = |has_route: bool| {
+            let add = |map: &mut Map| {
+                map.nodes.insert(node((120.0, -4.0)), at((120.0, -4.0)));
+                let platform = [("public_transport", "platform"), ("first", "7")].into();
+                map.markers
+                    .extend(read_marker(sign, vec![], &platform, &tags));
+                let other = [("public_transport", "stop_position"), ("second", "7")].into();
+                let object = Object::Node(node((100.0, 0.0)));
+                map.markers
+                    .extend(read_marker(object, vec![], &other, &tags));
+                map.markers.push(stop_position((120.0, 0.0)));
+                if has_route {
+                    let stop = Object::Node(node((120.0, 0.0)));
+                    map.routes
+                        .push(route("1", &[(stop, "stop"), (sign, "platform")]));
+                }
+            };
+            let network = network_with(Kind::Road, &street, add, &[("7", (110.0, -4.0))]);
+            let origin = Plane::at(LAT).project(at((0.0, 0.0)));
+            let east = |p: Xy| (p[0] - origin[0]).round() as i32;
+            let stop = &network.stops[0];
+            assert_eq!(east(stop.platform), 120);
+            stop.on_road.iter().map(|p| east(*p)).collect::<Vec<_>>()
+        };
+        assert_eq!(on_road(true), [120]);
+        // Without a route, only the less important tag tells where buses stop.
+        assert_eq!(on_road(false), [100]);
     }
 
     #[test]

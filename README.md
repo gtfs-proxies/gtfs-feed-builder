@@ -84,6 +84,10 @@ gtfs-feed-builder --osm slaskie-latest.osm.pbf --config feed.toml --output feed.
     `stop_code` in another tag, such as `ref`, name that tag as `stop_code_tag` in `feed.toml`.
     A code that several stops share is not used, and neither is an ID or code more than 100 m
     away from the stop. Stops without a known position are served from the nearest road.
+    `stop_code_tag` can list several tags, separated by commas and the most important first.
+    `gtfs:stop_id` comes before all of them. The first tag that can be used decides which stop
+    a position or platform belongs to, and what is found by a later tag is only used for stops
+    that no earlier tag gives a position.
   - **Doors.** They are on the right, so a stop belongs to the road and direction that have
     it on their right side. Where a line passes a stop twice, this also decides which time it
     stops there.
@@ -164,7 +168,8 @@ tolerance_m = 0.64            # how far a simplified shape may stray
 source_distance_unit_m = 1000 # the source's shape_dist_traveled is in kilometres
 
 [osm] # only for --osm
-stop_code_tag = "ref"         # the tag of stops and platforms that has the stop_code
+# The tags of stops and platforms that have the stop_code, the most important first.
+stop_code_tag = "gtfs:stop_code:PL-24-ZTM-Katowice, ref"
 ```
 
 ## Development
