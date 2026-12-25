@@ -187,5 +187,12 @@ program, so it does not repeat its mistakes:
 python3 tests/check_feed.py --config feed.toml --from 2026-12-17 feed.zip original/*.zip
 ```
 
+### Checking a feed with live positions
+
+[`tools/live-check`](tools/live-check/README.md) collects live vehicle positions and lists the
+places where vehicles do not follow the shapes of a feed. It works for any feed whose operator
+publishes positions, also for one that was not built with this program, and can compare several
+feeds and OpenStreetMap with the same positions.
+
 To release, set the version in `Cargo.toml`, run a build to update `Cargo.lock`, commit, and
 push a tag such as `v0.1.0`.

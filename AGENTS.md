@@ -27,7 +27,11 @@ the merge rules there are the specification.
 - `check`: the empty-day gate and block overlaps.
 - `text`, `write`, `report`, `config`: what their names say.
 
+`tools/live-check` is separate from the program: Python scripts that compare any feed with live
+vehicle positions. Its `README.md` has the details.
+
 ## Before committing
 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. After a
 change to merging or shapes, also build from real archives and run `tests/check_feed.py` and
-the MobilityData validator.
+the MobilityData validator. After a change to `tools/live-check`, run
+`python3 -m unittest discover tools/live-check` with its `requirements.txt` installed.
