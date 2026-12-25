@@ -21,9 +21,9 @@ import tomllib
 import zipfile
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-CALL = ("arrival_time", "departure_time", "stop_id", "stop_sequence", "pickup_type", "drop_off_type")
-# Text columns, which are cleaned and may be missing.
-CALL_TEXT = ("stop_headsign",)
+CALL = ("arrival_time", "departure_time", "stop_id", "stop_sequence")
+# Columns that may be missing. Their values are cleaned.
+CALL_OPTIONAL = ("pickup_type", "drop_off_type", "stop_headsign")
 
 
 # No-break space, zero-width characters and stray byte order marks.
@@ -85,12 +85,12 @@ def read_calls(path, dropped):
         header = next(reader)
         trip, stop, sequence = (header.index(c) for c in ("trip_id", "stop_id", "stop_sequence"))
         columns = [header.index(c) for c in CALL]
-        texts = [header.index(c) for c in CALL_TEXT if c in header]
+        optional = [(c, header.index(c)) for c in CALL_OPTIONAL if c in header]
         for row in reader:
             if row[stop] not in dropped:
-                # Leave out empty texts, so that a missing column equals an empty one.
-                text = [clean(row[c]) for c in texts if row[c]]
-                calls[row[trip]].append((int(row[sequence]), *(row[c] for c in columns), *text))
+                # Leave out empty values, so that a missing column equals an empty one.
+                extra = [(name, clean(row[c])) for name, c in optional if row[c]]
+                calls[row[trip]].append((int(row[sequence]), *(row[c] for c in columns), *extra))
     return {trip: hash(tuple(sorted(c))) for trip, c in calls.items() if len(c) >= 2}
 
 

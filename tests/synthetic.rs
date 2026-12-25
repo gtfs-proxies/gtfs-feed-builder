@@ -1322,3 +1322,152 @@ fn a_shape_that_vanishes_on_the_road_is_kept_and_not_counted_as_moved() {
     let counts = &feed.report.osm["road"];
     assert_eq!((counts.shapes, counts.shapes_fully_moved), (1, 0));
 }
+
+/// Three stations and a village without a railway, on a line that is not straight.
+fn railway() -> Archive {
+    archive("a.zip")
+        .table(
+            "routes.txt",
+            "route_id,agency_id,route_short_name,route_long_name,route_desc,route_type\n\
+             R1,1,D1,Linia,,2\n",
+        )
+        .table(
+            "stops.txt",
+            "stop_id,stop_code,stop_name,stop_lat,stop_lon\n\
+             A,1,Alfa,51.0001,17.00\nB,2,Beta,51.0051,17.04\nC,3,Gamma,51.0001,17.08\n\
+             D,4,Delta,51.10,17.20\n",
+        )
+        .service("7", DAILY, "20261228", "20261228")
+}
+
+const TRACK: OsmWay = (
+    &[("railway", "rail")],
+    &[
+        (51.0, 16.99),
+        (51.0, 17.01),
+        (51.005, 17.03),
+        (51.005, 17.05),
+        (51.0, 17.07),
+        (51.0, 17.09),
+    ],
+);
+
+#[test]
+fn trains_get_shapes_along_the_tracks_of_openstreetmap() {
+    let mut source = railway()
+        .trip("T1", "7", 8, &["A", "B", "C"])
+        .trip("T2", "7", 9, &["A", "C"])
+        .trip("T3", "7", 10, &["C", "A"])
+        .trip("T4", "7", 11, &["A", "D"]);
+    source.tables.remove("shapes.txt");
+    let trips = source.tables["trips.txt"]
+        .replace(",shape_id", "")
+        .replace(",S1", "");
+    source = source.table("trips.txt", &trips);
+    let bench = bench("2026-12-28").osm(&[TRACK]);
+    let feed = bench.build(&[source]).unwrap();
+
+    // T2 passes B without stopping, on the same line.
+    assert_eq!(
+        feed.values("trips.txt", &["trip_id", "shape_id"]),
+        ["T1 A-C", "T2 A-C", "T3 C-A", "T4 "]
+    );
+    let shape = |id: &str| -> Vec<String> {
+        let rows = feed.values("shapes.txt", &["shape_id", "shape_pt_lat", "shape_pt_lon"]);
+        let points = rows
+            .iter()
+            .filter_map(|row| row.strip_prefix(&format!("{id} ")));
+        points.map(str::to_owned).collect()
+    };
+    let mut expected = vec![
+        "51.000000 17.000000",
+        "51.000000 17.010000",
+        "51.005000 17.030000",
+        "51.005000 17.050000",
+        "51.000000 17.070000",
+        "51.000000 17.080000",
+    ];
+    assert_eq!(shape("A-C"), expected);
+    expected.reverse();
+    assert_eq!(shape("C-A"), expected);
+
+    let calls = feed.rows("stop_times.txt");
+    let distances = |trip: &str| -> Vec<f64> {
+        let calls = calls.iter().filter(|row| row["trip_id"] == trip);
+        calls
+            .map(|row| row["shape_dist_traveled"].parse().unwrap_or(-1.0))
+            .collect()
+    };
+    let [start, middle, end] = distances("T1")[..] else {
+        panic!("T1 should have three calls");
+    };
+    assert_eq!(start, 0.0);
+    assert!(
+        (middle * 2.0 - end).abs() < 1.0,
+        "{middle} is not half of {end}"
+    );
+    assert_eq!(distances("T4"), [-1.0, -1.0]);
+
+    let rail = feed.report.rail.as_ref().unwrap();
+    assert_eq!((rail.trips, rail.trips_without_way), (4, 1));
+    assert_eq!((rail.stop_patterns, rail.stop_patterns_without_way), (4, 1));
+    assert_eq!(rail.stops_without_track, ["D"]);
+    assert!(
+        feed.report
+            .warnings
+            .iter()
+            .any(|w| w.ends_with("not changed: 1"))
+    );
+    let sources = feed.values("attribution.txt", &["organization_name"]);
+    assert_eq!(sources, ["Operator", "OpenStreetMap contributors"]);
+}
+
+#[test]
+fn shapes_of_trains_are_kept_if_there_is_no_way_or_other_trips_need_them() {
+    // The shape goes straight from A to C and on to D. T3 is a replacement bus.
+    let shape = "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\n\
+                 S1,1,51.00,17.00\nS1,2,51.00,17.08\nS1,3,51.10,17.20\n";
+    let source = railway()
+        .table("shapes.txt", shape)
+        .append("routes.txt", "R2,1,Bus,Linia,,714\n")
+        .trip("T1", "7", 8, &["A", "C"])
+        .trip("T2", "7", 9, &["A", "C", "D"]);
+    let street: OsmWay = (&[("highway", "primary")], &[(51.0, 16.99), (51.0, 17.09)]);
+    let feed = |source: Archive| {
+        let bench = bench("2026-12-28").osm(&[TRACK, street]);
+        bench.build(&[source]).unwrap()
+    };
+    let points = |feed: &Feed, id: &str| {
+        let ids = feed.values("shapes.txt", &["shape_id"]);
+        ids.iter().filter(|shape| *shape == id).count()
+    };
+    let shapes = ["trip_id", "shape_id"];
+
+    let trains = feed(source.clone());
+    assert_eq!(trains.values("trips.txt", &shapes), ["T1 S1~2", "T2 S1"]);
+    assert_eq!((points(&trains, "S1~2"), points(&trains, "S1")), (6, 3));
+
+    let with_bus = source.trip("T3", "7", 10, &["A", "C"]);
+    let trips = with_bus.tables["trips.txt"].replace("R1,7,T3", "R2,7,T3");
+    let trips = trips.replace("R1,7,T2,Gamma,0,block-T2,S1\n", "");
+    let mixed = feed(with_bus.table("trips.txt", &trips));
+    assert_eq!(mixed.values("trips.txt", &shapes), ["T1 S1~2", "T3 S1"]);
+    assert_eq!((points(&mixed, "S1~2"), points(&mixed, "S1")), (6, 3));
+
+    let mut alone = railway().table("shapes.txt", shape);
+    alone = alone.trip("T1", "7", 8, &["A", "C"]);
+    let alone = feed(alone);
+    assert_eq!(alone.values("trips.txt", &shapes), ["T1 S1"]);
+    assert_eq!(points(&alone, "S1"), 6);
+}
+
+#[test]
+fn an_extract_without_railways_is_refused_for_trains() {
+    let source = railway().trip("T1", "7", 8, &["A", "C"]);
+    let street: OsmWay = (&[("highway", "primary")], &[(51.0, 16.99), (51.0, 17.09)]);
+    let error = bench("2026-12-28").osm(&[street]).error(&[source]);
+    assert!(
+        error.contains("no railway tracks near the stops of trains"),
+        "{error}"
+    );
+}
