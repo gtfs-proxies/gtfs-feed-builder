@@ -941,8 +941,8 @@ fn follow_osm(
             places[*index] = Place { id, code, point };
         }
     }
-    let code_tag = config.osm.stop_code_tag.as_deref();
-    let networks = osm::load(path, plane, &shapes, &places, code_tag)?;
+    let code_tags = &config.osm.stop_code_tag;
+    let networks = osm::load(path, plane, &shapes, &places, code_tags)?;
     let followed: Vec<_> = wanted
         .par_iter()
         .map(|(index, kind, line)| {

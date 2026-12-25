@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,9 +88,19 @@ pub struct Shapes {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Osm {
-    /// The tag of stops in the map that has the feed's `stop_code`, such as `ref`. Stops are
-    /// always found by `gtfs:stop_id`.
-    pub stop_code_tag: Option<String>,
+    /// The tags of stops in the map that have the feed's `stop_code`, such as `ref`, separated
+    /// by commas and the most important first. Stops are always found by `gtfs:stop_id`.
+    #[serde(deserialize_with = "comma_separated")]
+    pub stop_code_tag: Vec<String>,
+}
+
+fn comma_separated<'de, D: Deserializer<'de>>(source: D) -> Result<Vec<String>, D::Error> {
+    let text = String::deserialize(source)?;
+    let names: Vec<String> = text.split(',').map(|name| name.trim().to_owned()).collect();
+    if names.iter().any(String::is_empty) {
+        return Err(D::Error::custom(format!("a name is missing in \"{text}\"")));
+    }
+    Ok(names)
 }
 
 impl Default for Shapes {

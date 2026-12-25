@@ -1355,6 +1355,13 @@ fn stops_can_be_found_in_openstreetmap_by_their_code() {
     let by_code = "[osm]\nstop_code_tag = \"ref\"\n";
     assert_eq!(known(by_code, &source), 1);
     assert_eq!(known("", &source), 0);
+    // Several tags are tried in the given order. Here the map does not have the first.
+    let by_codes = "[osm]\nstop_code_tag = \"gtfs:stop_code:PL-1, ref\"\n";
+    assert_eq!(known(by_codes, &source), 1);
+    let mut unclear = bench("2026-12-28");
+    unclear.config += "[osm]\nstop_code_tag = \"ref,\"\n";
+    let error = unclear.error(std::slice::from_ref(&source));
+    assert!(error.contains("a name is missing in \"ref,\""), "{error}");
 
     // If stops share a code, it does not tell which of them this is.
     let shared = source
