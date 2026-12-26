@@ -1,0 +1,6 @@
+# Live positions for 24-ZTM-Katowice, checked on 2026-12-25.
+[[source]]
+name = "gzm"
+kind = "gtfs-rt"
+url = "https://gtfsrt.transportgzm.pl:5443/gtfsrt/gzm/vehiclePositions"
+every = 15
