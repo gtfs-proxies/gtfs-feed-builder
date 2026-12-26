@@ -32,16 +32,35 @@ python3 -m venv venv && venv/bin/pip install -r requirements.txt
    python3 collect.py --config examples/wroclaw.toml --feed feed.zip --hours 24 positions/
    ```
 
-   To let it run for days in the background, and to stop it:
+   To let it run for days in the background, make it a service in
+   `~/.config/systemd/user/live-positions@.service`. It starts again after a restart or an error,
+   and `--until` ends it:
 
    ```
-   systemd-run --user --unit=live-positions --working-directory="$PWD" \
-     python3 collect.py --config examples/wroclaw.toml --feed feed.zip --hours 168 positions/
-   systemctl --user stop live-positions
+   [Unit]
+   Description=Live vehicle positions: %i
+
+   [Service]
+   WorkingDirectory=/path/to/live-positions
+   ExecStart=/usr/bin/python3 collector/collect.py --config collector/examples/%i.toml --feed %i/feed.zip --until 2027-01-10 %i/positions
+   Restart=on-failure
+   RestartSec=60
+
+   [Install]
+   WantedBy=default.target
    ```
 
-   The computer has to stay on, and `loginctl enable-linger` keeps it running after logging out.
-   GitHub Actions is not suited: jobs end after six hours.
+   ```
+   systemctl --user enable --now live-positions@wroclaw    # and later: disable --now
+   journalctl --user -u live-positions@wroclaw             # errors of the sources
+   ```
+
+   Save to a disk: `/tmp` is often in memory. A weekday of Wrocław is about 120 MB, larger cities take
+   more. Nothing is collected while the computer sleeps, and logging out stops the service unless
+   `loginctl enable-linger` is set. GitHub Actions is not suited: jobs end after six hours.
+
+   Keep the feeds of these days too, or make sure that they can still be downloaded. Trip IDs often
+   change with every release.
 
 2. **Check the feed.** This can be repeated at any time while collecting.
 

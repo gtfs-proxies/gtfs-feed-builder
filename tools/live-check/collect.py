@@ -119,9 +119,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--feed", type=Path, help="GTFS feed with the names of the lines")
-    parser.add_argument("--hours", type=float, default=12)
+    length = parser.add_mutually_exclusive_group(required=True)
+    length.add_argument("--hours", type=float)
+    length.add_argument("--until", type=dt.date.fromisoformat, metavar="YYYY-MM-DD", help="last day, in local time")
     parser.add_argument("folder", type=Path)
     args = parser.parse_args()
+    if args.until:
+        end = dt.datetime.combine(args.until + dt.timedelta(days=1), dt.time()).timestamp()
+    else:
+        end = time.time() + args.hours * 3600
     lines = []
     if args.feed:
         with zipfile.ZipFile(args.feed) as archive, archive.open("routes.txt") as raw:
@@ -133,7 +139,7 @@ def main():
         source["tls"] = ssl.create_default_context()
         if "ca_file" in source:  # certificates that the server forgets to send
             source["tls"].load_verify_locations(args.config.parent / source["ca_file"])
-        threads.append(threading.Thread(target=collect, args=(source, lines, args.folder, time.time() + args.hours * 3600)))
+        threads.append(threading.Thread(target=collect, args=(source, lines, args.folder, end)))
     for thread in threads:
         thread.start()
     for thread in threads:

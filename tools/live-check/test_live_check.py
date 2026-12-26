@@ -8,6 +8,7 @@ from pathlib import Path as File
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zipfile
@@ -208,6 +209,18 @@ class Collecting(unittest.TestCase):
         message = field(1, field(1, b"2.0")) + field(2, field(1, b"id") + field(4, vehicle)) + field(2, field(1, b"none"))
         with mock.patch.object(collect, "download", return_value=message):
             self.assertEqual(list(collect.gtfs_rt({}, [])), [("bus", 128, "route", 51.5, 17.25, "trip")])
+
+    def test_collecting_ends_after_the_last_day(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = File(folder) / "config.toml"
+            config.write_text('[[source]]\nname = "live"\nkind = "gtfs-rt"\nevery = 1\n')
+            for day, goes_on in ((dt.date.today(), True), (dt.date.today() - dt.timedelta(days=1), False)):
+                ends = []
+                arguments = ["collect.py", "--config", str(config), "--until", day.isoformat(), folder]
+                with mock.patch.object(sys, "argv", arguments), \
+                        mock.patch.object(collect, "collect", lambda source, lines, folder, end: ends.append(end)):
+                    collect.main()
+                self.assertEqual(ends[0] > time.time(), goes_on)
 
 
 if __name__ == "__main__":
