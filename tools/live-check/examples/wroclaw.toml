@@ -1,0 +1,19 @@
+# Live positions for 02-MPK-Wroclaw, checked on 2026-12-25.
+
+# MPK's live map: all city trams and buses, but only their line number.
+[[source]]
+name = "mpk"
+kind = "mpk-wroclaw"
+url = "https://mpk.wroc.pl/bus_position"
+every = 10
+
+# Suburban lines (9xx, 6xx) and a few city lines, with trip IDs.
+[[source]]
+name = "dlugoleka"
+kind = "gtfs-rt"
+url = "https://mapadlugoleka.klosok.eu/vehicle_positions.pb"
+every = 15
+# The live feed says 17898430 where the timetable says 32_17898430.
+trip_id = '_(.*)$'
+# The server does not send its whole certificate chain, see "Certificate errors" in README.md.
+ca_file = "ca.pem"
