@@ -1487,16 +1487,12 @@ const TRACK: OsmWay = (
 
 #[test]
 fn trains_get_shapes_along_the_tracks_of_openstreetmap() {
-    let mut source = railway()
+    let source = railway()
         .trip("T1", "7", 8, &["A", "B", "C"])
         .trip("T2", "7", 9, &["A", "C"])
         .trip("T3", "7", 10, &["C", "A"])
         .trip("T4", "7", 11, &["A", "D"]);
-    source.tables.remove("shapes.txt");
-    let trips = source.tables["trips.txt"]
-        .replace(",shape_id", "")
-        .replace(",S1", "");
-    source = source.table("trips.txt", &trips);
+    let source = without_shapes(source);
     let bench = bench("2026-12-28").osm(&[TRACK]);
     let feed = bench.build(&[source]).unwrap();
 
@@ -1603,4 +1599,96 @@ fn an_extract_without_railways_is_refused_for_trains() {
         error.contains("no railway tracks near the stops of trains"),
         "{error}"
     );
+}
+
+/// Buses with stops at A, B and C on the main road, and at D far from any road.
+fn buses() -> Archive {
+    let routes = "route_id,agency_id,route_short_name,route_long_name,route_desc,route_type\n\
+                  R1,1,7,Linia,,3\n";
+    railway().table("routes.txt", routes)
+}
+
+const ROAD: OsmWay = (
+    &[("highway", "secondary")],
+    &[
+        (51.0, 16.99),
+        (51.0, 17.01),
+        (51.005, 17.03),
+        (51.005, 17.05),
+        (51.0, 17.07),
+        (51.0, 17.09),
+    ],
+);
+
+fn without_shapes(mut source: Archive) -> Archive {
+    source.tables.remove("shapes.txt");
+    let trips = source.tables["trips.txt"]
+        .replace(",shape_id", "")
+        .replace(",S1", "");
+    source.table("trips.txt", &trips)
+}
+
+#[test]
+fn buses_without_shapes_get_them_along_the_roads_of_openstreetmap() {
+    let source = buses()
+        .trip("T1", "7", 8, &["A", "B", "C"])
+        .trip("T2", "7", 9, &["A", "C"])
+        .trip("T3", "7", 10, &["C", "A"])
+        .trip("T4", "7", 11, &["A", "D"]);
+    let source = without_shapes(source);
+    let plain = bench("2026-12-28").build(std::slice::from_ref(&source));
+    assert!(plain.unwrap().rows("shapes.txt").is_empty());
+
+    let bench = bench("2026-12-28").osm(&[ROAD]);
+    let feed = bench.build(std::slice::from_ref(&source)).unwrap();
+    assert_eq!(
+        feed.values("trips.txt", &["trip_id", "shape_id"]),
+        ["T1 A-C", "T2 A-C", "T3 C-A", "T4 "]
+    );
+    let points = feed.values("shapes.txt", &["shape_id", "shape_pt_lat", "shape_pt_lon"]);
+    assert_eq!(
+        points[..6],
+        [
+            "A-C 51.000000 17.000000",
+            "A-C 51.000000 17.010000",
+            "A-C 51.005000 17.030000",
+            "A-C 51.005000 17.050000",
+            "A-C 51.000000 17.070000",
+            "A-C 51.000000 17.080000",
+        ]
+    );
+    let bus = feed.report.bus.as_ref().unwrap();
+    assert_eq!((bus.trips, bus.trips_without_way), (4, 1));
+    assert_eq!((bus.stop_patterns, bus.stop_patterns_without_way), (4, 1));
+    assert_eq!(bus.stops_without_road, ["D"]);
+    let warnings = &feed.report.warnings;
+    assert!(warnings.iter().any(|w| w.ends_with("have no shape: 1")));
+    let sources = feed.values("attribution.txt", &["organization_name"]);
+    assert_eq!(sources, ["Operator", "OpenStreetMap contributors"]);
+
+    let elsewhere: OsmWay = (&[("highway", "primary")], &[(52.0, 21.0), (52.0, 21.1)]);
+    let error = bench.osm(&[elsewhere]).error(&[source]);
+    assert!(
+        error.contains("no roads near the stops of buses"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_extract_with_only_railways_is_enough_if_some_buses_have_no_shape() {
+    let source = railway()
+        .append("routes.txt", "R2,1,Bus,Linia,,714\n")
+        .trip("T1", "7", 8, &["A", "C"])
+        .trip("T2", "7", 9, &["A", "C"]);
+    let trips = source.tables["trips.txt"].replace("R1,7,T2", "R2,7,T2");
+    let source = without_shapes(source.table("trips.txt", &trips));
+    let shapes = |ways: &[OsmWay]| {
+        let feed = bench("2026-12-28")
+            .osm(ways)
+            .build(std::slice::from_ref(&source));
+        feed.unwrap().values("trips.txt", &["trip_id", "shape_id"])
+    };
+    assert_eq!(shapes(&[TRACK]), ["T1 A-C", "T2 "]);
+    let road: OsmWay = (&[("highway", "primary")], &[(51.0, 16.99), (51.0, 17.09)]);
+    assert_eq!(shapes(&[TRACK, road]), ["T1 A-C~2", "T2 A-C"]);
 }

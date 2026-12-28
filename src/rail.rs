@@ -10,14 +10,15 @@
 //!
 //! Costs are metres.
 
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use osmpbf::{Element, ElementReader};
 use rayon::prelude::*;
 
-use crate::osm::{Cell, Open, around, cell};
+use crate::course::{self, Course, Place};
+use crate::osm::{Cell, around, cell};
 use crate::shapes::{LatLon, Plane, Xy, distance, nearest};
 
 /// A stop belongs to tracks that are at most this far away. Feeds often have one position for
@@ -125,16 +126,6 @@ fn reverse(piece: usize) -> usize {
     piece ^ 1
 }
 
-/// A place on a track next to a stop.
-#[derive(Clone, Copy)]
-struct Place {
-    piece: usize,
-    /// The fraction of the piece before it.
-    at: f64,
-    /// Metres to the stop.
-    gap: f64,
-}
-
 /// The cells that a shape crosses, and those next to them.
 pub struct Guide(HashSet<Cell>);
 
@@ -224,7 +215,13 @@ impl Network {
         network.stops = stops
             .par_iter()
             .map(|(stop, point)| {
-                let places = network.near(plane.project(*point), REACH_M);
+                let near = network.near(plane.project(*point), REACH_M);
+                let places = near.into_iter().map(|(piece, gap, at)| Place {
+                    piece,
+                    at,
+                    cost: ACCESS * gap,
+                });
+                let places = places.collect();
                 (*stop, (*point, places))
             })
             .collect();
@@ -271,8 +268,9 @@ impl Network {
         ]
     }
 
-    /// The nearest place on every piece that is at most `reach` metres away.
-    fn near(&self, p: Xy, reach: f64) -> Vec<Place> {
+    /// The pieces that are at most `reach` metres away, with their distance and the fraction of
+    /// the piece that is closest.
+    fn near(&self, p: Xy, reach: f64) -> Vec<(usize, f64, f64)> {
         let mut pieces: Vec<usize> = around(cell(p, CELL_M))
             .filter_map(|cell| self.grid.get(&cell))
             .flatten()
@@ -283,10 +281,10 @@ impl Network {
         let place = |piece: usize| {
             let Piece { from, to, .. } = self.pieces[piece];
             let (gap, at) = nearest(p, self.points[from].1, self.points[to].1, 0.0);
-            Place { piece, at, gap }
+            (piece, gap, at)
         };
         let places = pieces.into_iter().map(place);
-        places.filter(|place| place.gap <= reach).collect()
+        places.filter(|(_, gap, _)| *gap <= reach).collect()
     }
 
     /// Whether another track runs next to this one on its right side.
@@ -297,9 +295,9 @@ impl Network {
             middle[0] + y * TRACK_SPACING_M,
             middle[1] - x * TRACK_SPACING_M,
         ];
-        self.near(right, SPACING_SLACK_M).iter().any(|other| {
-            let [ox, oy] = self.pieces[other.piece].heading;
-            other.piece / 2 != piece / 2 && (x * ox + y * oy).abs() > PARALLEL
+        self.near(right, SPACING_SLACK_M).iter().any(|(other, ..)| {
+            let [ox, oy] = self.pieces[*other].heading;
+            other / 2 != piece / 2 && (x * ox + y * oy).abs() > PARALLEL
         })
     }
 
@@ -309,218 +307,84 @@ impl Network {
     }
 
     /// The shortest way that passes all stops in this order, or `None` if there is none that
-    /// is plausible.
-    pub fn follow(&self, stops: &[usize], guide: Option<&Guide>) -> Option<Course> {
-        let mut layers: Vec<Layer> = Vec::with_capacity(stops.len());
-        for stop in stops {
-            let layer = match layers.last() {
-                Some(before) => {
-                    let from = self.stops[&stops[layers.len() - 1]].0;
-                    self.reach(&before.states, from, *stop, guide)
-                }
-                None => {
-                    let places = self.stops[stop].1.iter();
-                    let states = places.map(|place| State {
-                        place: *place,
-                        cost: ACCESS * place.gap,
-                        direct: None,
-                    });
-                    Layer {
-                        states: states.collect(),
-                        before: HashMap::new(),
-                    }
-                }
-            };
-            if layer.states.is_empty() {
-                return None;
-            }
-            layers.push(layer);
-        }
-        self.trace(&layers, guide)
+    /// is plausible. Also returns how many metres of it are not near the guide.
+    pub fn follow(&self, stops: &[usize], guide: Option<&Guide>) -> Option<(Course, f64)> {
+        let guided = Guided {
+            network: self,
+            guide,
+        };
+        let stops: Vec<course::Stop> = stops
+            .iter()
+            .map(|stop| {
+                let (point, places) = &self.stops[stop];
+                (*point, places.as_slice())
+            })
+            .collect();
+        let course = course::find(&guided, &stops)?;
+        let away = course.passed.iter().filter(|piece| guided.is_away(**piece));
+        let away = away.map(|piece| self.pieces[*piece].length).sum();
+        Some((course, away))
+    }
+}
+
+/// The tracks for a train whose shape in the feed is a guide.
+struct Guided<'a> {
+    network: &'a Network,
+    guide: Option<&'a Guide>,
+}
+
+impl Guided<'_> {
+    fn is_away(&self, piece: usize) -> bool {
+        self.guide
+            .is_some_and(|guide| !guide.is_near(self.network.point(piece, 0.5)))
+    }
+}
+
+impl course::Network for Guided<'_> {
+    const SPARE: f64 = SPARE_M;
+
+    fn ends(&self, piece: usize) -> [LatLon; 2] {
+        let Piece { from, to, .. } = self.network.pieces[piece];
+        [from, to].map(|point| self.network.points[point].0)
     }
 
-    /// The cheapest ways to the places near a stop, from the states at the stop before it.
-    fn reach(&self, origins: &[State], from: LatLon, stop: usize, guide: Option<&Guide>) -> Layer {
-        let (goal, places) = &self.stops[&stop];
-        let goals: HashMap<usize, Place> = places.iter().map(|p| (p.piece, *p)).collect();
-        let cost_of = |piece: usize| self.cost(piece, guide);
-        // The way that is still ahead is never longer than what this expects.
-        let ahead = |piece: usize| {
-            let start = self.points[self.pieces[piece].from].0;
-            (start.metres_to(*goal) - REACH_M).max(0.0)
-        };
-        let mut search = Search {
-            costs: HashMap::new(),
-            before: HashMap::new(),
-            open: BinaryHeap::new(),
-        };
-        let enter = |search: &mut Search, before: Before, last: usize, cost: f64| {
-            for next in &self.next[self.pieces[last].to] {
-                let ([ax, ay], [bx, by]) = (self.pieces[last].heading, self.pieces[*next].heading);
-                let cosine = ax * bx + ay * by;
-                if cosine >= SHARPEST && *next != reverse(last) {
-                    let cost = cost + BEND_M * (1.0 - cosine);
-                    search.improve(*next, cost, before, cost + ahead(*next));
-                }
-            }
-        };
-        let mut reached: HashMap<usize, State> = HashMap::new();
-        let mut arrive = |place: Place, cost: f64, direct: Option<usize>| {
-            let cost = cost + ACCESS * place.gap;
-            let known = reached.get(&place.piece);
-            if known.is_none_or(|state| cost < state.cost) {
-                let state = State {
-                    place,
-                    cost,
-                    direct,
-                };
-                reached.insert(place.piece, state);
-            }
-            cost
-        };
-        let (mut cheapest, mut best) = (f64::INFINITY, f64::INFINITY);
-        for (index, state) in origins.iter().enumerate() {
-            cheapest = cheapest.min(state.cost);
-            for turned in [false, true] {
-                let (piece, at, cost) = if turned {
-                    let Place { piece, at, .. } = state.place;
-                    (reverse(piece), 1.0 - at, state.cost + TURN_BACK_M)
-                } else {
-                    (state.place.piece, state.place.at, state.cost)
-                };
-                if let Some(place) = goals.get(&piece).filter(|place| place.at >= at) {
-                    let cost = cost + (place.at - at) * cost_of(piece);
-                    best = best.min(arrive(*place, cost, Some(index)));
-                }
-                let cost = cost + (1.0 - at) * cost_of(piece);
-                enter(&mut search, Before::Stop(index), piece, cost);
-            }
-        }
-        let longest = DETOUR * from.metres_to(*goal) + DETOUR_M;
-        let limit = cheapest + longest * guide.map_or(1.0, |_| OFF_GUIDE);
-        while let Some(Open(expected, piece)) = search.open.pop() {
-            if expected > limit.min(best + SPARE_M) {
-                break;
-            }
-            let cost = search.costs[&piece];
-            if expected > cost + ahead(piece) {
-                continue;
-            }
-            if let Some(place) = goals.get(&piece) {
-                best = best.min(arrive(*place, cost + place.at * cost_of(piece), None));
-            }
-            let cost = cost + cost_of(piece);
-            enter(&mut search, Before::Piece(piece), piece, cost);
-        }
-        let mut states: Vec<State> = reached.into_values().collect();
-        states.sort_unstable_by_key(|state| state.place.piece);
-        Layer {
-            states,
-            before: search.before,
-        }
+    fn cost(&self, piece: usize) -> f64 {
+        let away = self.is_away(piece);
+        self.network.pieces[piece].cost * if away { OFF_GUIDE } else { 1.0 }
     }
 
-    fn cost(&self, piece: usize, guide: Option<&Guide>) -> f64 {
-        let away = self.is_away(piece, guide);
-        self.pieces[piece].cost * if away { OFF_GUIDE } else { 1.0 }
-    }
-
-    fn is_away(&self, piece: usize, guide: Option<&Guide>) -> bool {
-        guide.is_some_and(|guide| !guide.is_near(self.point(piece, 0.5)))
-    }
-
-    /// Walk back from the cheapest state at the last stop and collect the points of the way.
-    fn trace(&self, layers: &[Layer], guide: Option<&Guide>) -> Option<Course> {
-        let last = layers.last()?.states.iter().enumerate();
-        let mut state = last.min_by(|a, b| a.1.cost.total_cmp(&b.1.cost))?.0;
-        // The points, and which of them are stops, in reverse order.
-        let (mut points, mut stops) = (Vec::new(), Vec::new());
-        let mut away = 0.0;
-        for layer in layers.iter().rev() {
-            let State { place, direct, .. } = layer.states[state];
-            let Piece { from, to, .. } = self.pieces[place.piece];
-            stops.push(points.len());
-            points.push(self.points[from].0.towards(self.points[to].0, place.at));
-            let mut origin = direct;
-            let mut piece = place.piece;
-            while origin.is_none() {
-                // The first layer has no way that leads to it.
-                let Some(before) = layer.before.get(&piece) else {
-                    break;
-                };
-                points.push(self.points[self.pieces[piece].from].0);
-                match before {
-                    Before::Stop(stop) => origin = Some(*stop),
-                    Before::Piece(before) => {
-                        piece = *before;
-                        if self.is_away(piece, guide) {
-                            away += self.pieces[piece].length;
-                        }
-                    }
-                }
-            }
-            state = origin.unwrap_or(0);
-        }
-        points.reverse();
-        let mut metres = vec![0.0];
-        for ends in points.windows(2) {
-            metres.push(metres[metres.len() - 1] + ends[0].metres_to(ends[1]));
-        }
-        let end = points.len() - 1;
-        let along = stops.iter().rev().map(|stop| metres[end - stop]).collect();
-        Some(Course {
-            points,
-            along,
-            away_m: away,
+    fn after(&self, piece: usize) -> impl Iterator<Item = (usize, f64)> {
+        let Network { pieces, next, .. } = self.network;
+        let [ax, ay] = pieces[piece].heading;
+        next[pieces[piece].to].iter().filter_map(move |next| {
+            let [bx, by] = pieces[*next].heading;
+            let cosine = ax * bx + ay * by;
+            (cosine >= SHARPEST && *next != reverse(piece))
+                .then_some((*next, BEND_M * (1.0 - cosine)))
         })
     }
-}
 
-/// The way of a train.
-pub struct Course {
-    pub points: Vec<LatLon>,
-    /// Metres from the start for every stop.
-    pub along: Vec<f64>,
-    /// Metres that are not near the guide.
-    pub away_m: f64,
-}
+    fn leave(&self, Place { piece, at, .. }: Place) -> impl Iterator<Item = Place> {
+        let on = Place {
+            piece,
+            at,
+            cost: 0.0,
+        };
+        let back = Place {
+            piece: reverse(piece),
+            at: 1.0 - at,
+            cost: TURN_BACK_M,
+        };
+        [on, back].into_iter()
+    }
 
-/// A place where the train can be at a stop.
-struct State {
-    place: Place,
-    cost: f64,
-    /// The state at the stop before, if that is on the same piece of track. Otherwise
-    /// `Layer::before` has the way that leads to the piece.
-    direct: Option<usize>,
-}
+    fn ahead(&self, piece: usize, stop: LatLon) -> f64 {
+        (self.ends(piece)[0].metres_to(stop) - REACH_M).max(0.0)
+    }
 
-/// What leads to a piece of track.
-#[derive(Clone, Copy)]
-enum Before {
-    /// A state at the stop before.
-    Stop(usize),
-    Piece(usize),
-}
-
-struct Layer {
-    states: Vec<State>,
-    before: HashMap<usize, Before>,
-}
-
-struct Search {
-    /// The cost of the cheapest known way to the start of each piece.
-    costs: HashMap<usize, f64>,
-    before: HashMap<usize, Before>,
-    open: BinaryHeap<Open>,
-}
-
-impl Search {
-    fn improve(&mut self, piece: usize, cost: f64, before: Before, expected: f64) {
-        if self.costs.get(&piece).is_none_or(|known| cost < *known) {
-            self.costs.insert(piece, cost);
-            self.before.insert(piece, before);
-            self.open.push(Open(expected, piece));
-        }
+    fn limit(&self, from: LatLon, to: LatLon) -> f64 {
+        let longest = DETOUR * from.metres_to(to) + DETOUR_M;
+        longest * self.guide.map_or(1.0, |_| OFF_GUIDE)
     }
 }
 
@@ -611,7 +475,7 @@ mod tests {
 
     fn follow(network: &Network, stops: &[usize], guide: Option<&Guide>) -> Option<Walked> {
         let origin = Plane::at(LAT).project(LatLon(LAT, 17.0));
-        let course = network.follow(stops, guide)?;
+        let (course, _) = network.follow(stops, guide)?;
         let whole = |p: &LatLon| {
             let [x, y] = Plane::at(LAT).project(*p);
             let metres = [x - origin[0], y - origin[1]].map(|m| m.round() as i32);

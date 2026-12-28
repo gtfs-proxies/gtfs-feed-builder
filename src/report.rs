@@ -25,6 +25,9 @@ pub struct Report {
     /// How shapes were moved onto OpenStreetMap, if that was asked for.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub osm: BTreeMap<&'static str, OsmCounts>,
+    /// The ways of buses without a shape along the roads of OpenStreetMap, if that was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus: Option<BusCounts>,
     /// The ways of trains along the tracks of OpenStreetMap, if that was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rail: Option<RailCounts>,
@@ -73,6 +76,21 @@ pub struct OsmCounts {
     pub stops_with_known_place: usize,
     /// Those that the shape does not pass at that place.
     pub stops_missed: usize,
+}
+
+/// Trips by bus without a shape, which follow the roads of OpenStreetMap from stop to stop.
+#[derive(Debug, Default, Serialize)]
+pub struct BusCounts {
+    pub trips: usize,
+    /// Trips without a plausible way along the roads. They have no shape.
+    pub trips_without_way: usize,
+    /// Different sequences of stops, counted once per line.
+    pub stop_patterns: usize,
+    pub stop_patterns_without_way: usize,
+    /// Kilometres of all ways that were found, counted once per line and sequence of stops.
+    pub kilometres: u64,
+    /// IDs of the stops that have no road near them.
+    pub stops_without_road: Vec<String>,
 }
 
 /// Trips by rail, which follow the tracks of OpenStreetMap from stop to stop.

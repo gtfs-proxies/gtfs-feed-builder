@@ -17,7 +17,7 @@ const HINT_SLACK_M: f64 = 150.0;
 pub type Xy = [f64; 2];
 
 /// Latitude and longitude in degrees.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LatLon(pub f64, pub f64);
 
 impl LatLon {
