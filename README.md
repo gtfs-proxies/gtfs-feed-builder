@@ -43,6 +43,7 @@ The build fails, and leaves an existing output file alone, if:
    the long name or description does.
 5. **For other tables, the newest row wins.** Rows about trips, stops, routes or services that
    are no longer in the feed are left out, and so are agencies that nothing refers to.
+   Without `agency_id`, which a feed with one agency may leave out, the newest agency wins.
 
 Stops always get their newest position. The report lists those that were more than 100 m away
 in an older archive as `moved_stops`: a stop may have moved, or its ID may have been reused.

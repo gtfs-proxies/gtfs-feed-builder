@@ -921,6 +921,35 @@ fn agencies_that_nothing_refers_to_are_left_out() {
 }
 
 #[test]
+fn a_single_agency_needs_no_id() {
+    let routes = "route_id,route_short_name,route_long_name,route_desc,route_type\nR1,1,Linia,,2\n";
+    let old = archive("schedule_1.zip")
+        .table("agency.txt", "agency_name,agency_phone\nKoleje,111\n")
+        .table("routes.txt", routes)
+        .service("4", DAILY, "20261228", "20261228")
+        .trip("T1", "4", 6, ABC);
+    let new = archive("schedule_2.zip")
+        .table("agency.txt", "agency_name,agency_phone\nKoleje,222\n")
+        .table("routes.txt", routes)
+        .service("4", DAILY, "20261229", "20261229")
+        .trip("T1", "4", 6, ABC);
+    let bench = bench("2026-12-28");
+
+    let feed = bench.build(&[old.clone(), new.clone()]).unwrap();
+    assert_eq!(
+        feed.values("agency.txt", &["agency_name", "agency_phone"]),
+        ["Koleje 222"]
+    );
+
+    let several = new.append("agency.txt", "Inne,333\n");
+    let error = bench.error(&[old, several]);
+    assert!(
+        error.contains("several agencies without an agency_id"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_archive_without_trips_does_not_claim_its_dates() {
     let full = archive("schedule_1.zip")
         .service("4", DAILY, "20261228", "20261229")
