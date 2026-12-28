@@ -1487,8 +1487,9 @@ fn copy_keyed_table(
                 .iter()
                 .filter_map(|c| layout.column(c))
                 .collect::<Vec<_>>();
+            // A feed with one agency need not give it an ID. Then every row is about that agency.
             ensure!(
-                !present.is_empty(),
+                !present.is_empty() || name == "agency.txt",
                 "{name}: missing key columns {columns:?}"
             );
             present
@@ -1509,7 +1510,14 @@ fn copy_keyed_table(
         let Some(table) = source.tables.get(name) else {
             continue;
         };
+        let mut rows = 0;
         table.for_each(|_, row| {
+            rows += 1;
+            ensure!(
+                rows == 1 || !key.is_empty(),
+                "{}: {name}: several agencies without an agency_id",
+                source.name
+            );
             let mut fields = layout.fields(index, row);
             if let Some(route) = references.route {
                 routes.rename(index, &mut fields[route]);

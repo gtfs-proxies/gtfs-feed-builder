@@ -252,7 +252,7 @@ def main():
             stops = {row["stop_id"] for row in rows(archive, "stops.txt")}
             routes = {row["route_id"] for row in rows(archive, "routes.txt")}
             repeated = Counter(row["service_id"] for row in rows(archive, "calendar.txt"))
-            agencies = {row["agency_id"] for row in rows(archive, "agency.txt")}
+            agencies = {row.get("agency_id", "") for row in rows(archive, "agency.txt")}
             route_agencies = [row.get("agency_id", "") for row in rows(archive, "routes.txt")]
             named = {row.get("agency_id", "") for table in archive.namelist()
                      if table not in ("agency.txt", "routes.txt", "stop_times.txt", "shapes.txt")
