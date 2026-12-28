@@ -100,10 +100,33 @@ gtfs-feed-builder --osm slaskie-latest.osm.pbf --config feed.toml --output feed.
 - Where no road is within about 20 m, or no track within about 45 m, the source's line is
   kept. The report counts these kilometres as `kilometres_kept`, and as `stops_missed` how
   many of the known stop positions a shape does not pass.
-- Trains are described below. Other kinds of vehicles, and shapes that buses or trams share
-  with another kind, are left alone. Trips, times and stops never change; the distances of
-  stops along the shape are computed again.
+- Trains, and buses without a shape, are described below. Other kinds of vehicles, and shapes
+  that buses or trams share with another kind, are left alone. Trips, times and stops never
+  change; the distances of stops along the shape are computed again.
 - The extract has to cover the whole feed. Outside of it, shapes are kept as they are.
+
+### Buses without a shape
+
+Some feeds have no shapes. Their buses get the fastest way along the roads from stop to stop:
+
+- Small roads are slower than main roads, and turns cost time. Roads on a route relation of the
+  same line are preferred, then roads on any route.
+- A stop belongs to the closest road within 60 m, or within 250 m if there is none, and to the
+  direction that has it on the right side. If that is far, the bus stops on the other side.
+- Buses turn back on the spot only where they have to, such as at the end of a village without
+  a loop. Forbidden turns are avoided.
+- Roads under construction count as closed. They are used only if everything else is much
+  longer, because the timetable can still have buses there.
+- If a stop has no road, or if the way to it is far longer than the straight line, the trip has
+  no shape. The report counts these as `trips_without_way` under `bus`, and lists
+  `stops_without_road`.
+- New shapes are named after their first and last stop: `A-C`, `A-C~2`.
+
+This is a guess: where two ways are about as good, it can choose the wrong one. To measure it, the
+shapes of the Katowice and Wrocław feeds were hidden and built again from the stops alone. Of the
+hidden shapes, 98.7% (Katowice) and 99.3% (Wrocław) of the kilometres were within 25 m of the new
+ones, not counting the first and last 100 m. Most lines there have a route in OpenStreetMap. In a
+smaller sample without using these routes, it was 98.5% and 98.9%.
 
 ### Trains
 

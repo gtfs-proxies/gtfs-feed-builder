@@ -4,6 +4,7 @@ mod archive;
 mod calendar;
 mod check;
 mod config;
+mod course;
 mod merge;
 mod osm;
 mod rail;

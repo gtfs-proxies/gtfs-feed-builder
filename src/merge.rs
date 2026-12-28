@@ -19,7 +19,7 @@ use crate::calendar::{self, Day, Days, WEEKDAYS};
 use crate::config::Config;
 use crate::osm::{self, Kind, Network, Place};
 use crate::rail::{self, Guide};
-use crate::report::{OsmCounts, RailCounts, Report};
+use crate::report::{BusCounts, OsmCounts, RailCounts, Report};
 use crate::shapes::{self, LatLon, Line, Plane, Xy};
 use crate::text::{clean, route_names};
 use crate::write::{Output, Rows};
@@ -765,7 +765,46 @@ fn geometry(
             line.names.insert(name);
             line.patterns.insert(pattern);
         }
-        moved = follow_osm(path, &mut lines, &uses, stops, plane, config, report)?;
+        let mut buses = Buses::new();
+        for (index, trip) in trips.iter().enumerate() {
+            let (name, kind) = &routes.lines[&trip.found.route];
+            if patterns[index].is_none()
+                && Kind::of(kind) == Some(Kind::Road)
+                && let Some(calls) = served(trip)?
+            {
+                let stops = calls.into_iter().map(|(stop, _)| stop).collect();
+                buses.entry((name, stops)).or_default().push(index);
+            }
+        }
+        moved.networks = read_osm(path, &lines, &uses, &buses, stops, plane, config)?;
+        moved.kinds = follow_osm(&moved.networks, &mut lines, &uses, plane, config, report);
+        let ids = ids_of(stops);
+        let mut unnamed = Vec::new();
+        if let Some(roads) = moved.networks.get(&Kind::Road)
+            && !buses.is_empty()
+        {
+            // An extract for trains can be without roads.
+            let has_trains = trips
+                .iter()
+                .any(|trip| rail::is_train(&routes.lines[&trip.found.route].1));
+            ensure!(
+                has_trains || moved.networks.values().any(|network| !network.is_empty()),
+                "{} has no roads near the stops of buses",
+                path.display()
+            );
+            let ways = connect_stops(roads, &buses, stops, plane, tolerance, report);
+            for (trips, way) in buses.values().zip(ways) {
+                let Some((line, served)) = way else { continue };
+                let [first, last] = [0, served.len() - 1].map(|call| ids[served[call].0]);
+                unnamed.push((lines.len(), format!("{first}-{last}")));
+                for trip in trips {
+                    patterns[*trip] = Some((lines.len(), served.clone()));
+                }
+                moved.kinds.insert(lines.len(), Kind::Road);
+                names.push(String::new());
+                lines.push(line);
+            }
+        }
         let mut trains = Trains::new();
         let mut on_rails = 0;
         for (index, trip) in trips.iter().enumerate() {
@@ -782,11 +821,10 @@ fn geometry(
                 trains.entry((line, stops)).or_default().push(index);
             }
         }
-        if report.osm.is_empty() && on_rails == 0 {
-            let warning = "no trains, and no shapes of buses or trams to move onto OpenStreetMap";
+        if report.osm.is_empty() && buses.is_empty() && on_rails == 0 {
+            let warning = "no buses or trains, and no shapes of trams to move onto OpenStreetMap";
             report.warnings.push(warning.into());
         }
-        let mut unnamed = Vec::new();
         if on_rails > 0 {
             let ways = find_ways(path, &trains, stops, &lines, plane, tolerance, report)?;
             let found = trains.values().zip(&ways).filter(|(_, way)| way.is_some());
@@ -798,7 +836,14 @@ fn geometry(
             }
             let counts = report.rail.get_or_insert_default();
             (counts.trips, counts.trips_without_way) = (on_rails, left);
-            unnamed = use_ways(&trains, ways, stops, &mut names, &mut lines, &mut patterns);
+            unnamed.extend(use_ways(
+                &trains,
+                ways,
+                &ids,
+                &mut names,
+                &mut lines,
+                &mut patterns,
+            ));
         }
         let again = shapes::share(&lines, tolerance);
         for (line, name) in unnamed {
@@ -870,7 +915,9 @@ type Pattern = (usize, Served);
 type Served = Vec<(usize, Option<i64>)>;
 /// The trips by rail for each line, if they have one, and sequence of stops.
 type Trains = BTreeMap<(Option<usize>, Vec<usize>), Vec<usize>>;
-/// The way of a train along the tracks, with its stops.
+/// The trips by bus without a shape, for each name of a line and sequence of stops.
+type Buses<'a> = BTreeMap<(&'a str, Vec<usize>), Vec<usize>>;
+/// The way of a train or bus along the tracks or roads, with its stops.
 type Way = (Line, Served);
 
 fn place(
@@ -913,26 +960,26 @@ impl Moved {
     }
 }
 
-/// Move lines onto the roads or tracks of an OpenStreetMap extract. Lines used by several
-/// kinds of vehicles, or by ones that run on neither, stay as they are.
-fn follow_osm(
+/// The only kind of vehicle on a line, if OpenStreetMap can tell where it runs.
+fn only_kind(line: &Use) -> Option<Kind> {
+    (line.kinds.len() == 1).then(|| *line.kinds.first()?)?
+}
+
+/// Read the roads and tracks that are near the lines in `uses` or between the stops of `buses`.
+fn read_osm(
     path: &Path,
-    lines: &mut [Line],
+    lines: &[Line],
     uses: &BTreeMap<usize, Use>,
+    buses: &Buses,
     stops: &Stops,
     plane: Plane,
     config: &Config,
-    report: &mut Report,
-) -> Result<Moved> {
-    let wanted: Vec<(usize, Kind, &Use)> = uses
-        .iter()
-        .filter(|(_, line)| line.kinds.len() == 1)
-        .filter_map(|(index, line)| Some((*index, (*line.kinds.first()?)?, line)))
-        .collect();
-    if wanted.is_empty() {
-        return Ok(Moved::default());
+) -> Result<HashMap<Kind, Network>> {
+    let shapes = uses.iter().filter(|(_, line)| only_kind(line).is_some());
+    let shapes: Vec<&Line> = shapes.map(|(index, _)| &lines[*index]).collect();
+    if shapes.is_empty() && buses.is_empty() {
+        return Ok(HashMap::new());
     }
-    let shapes: Vec<&Line> = wanted.iter().map(|(line, ..)| &lines[*line]).collect();
     let mut places = vec![Place::default(); stops.list.len()];
     for (id, index) in &stops.index {
         let stop = &stops.list[*index];
@@ -941,8 +988,27 @@ fn follow_osm(
             places[*index] = Place { id, code, point };
         }
     }
+    let hops = buses.keys().flat_map(|(_, stops)| stops.windows(2));
+    let hops = hops.map(|pair| (pair[0], pair[1])).collect();
     let code_tags = &config.osm.stop_code_tag;
-    let networks = osm::load(path, plane, &shapes, &places, code_tags)?;
+    osm::load(path, plane, &shapes, &hops, &places, code_tags)
+}
+
+/// Move lines onto the roads or tracks of OpenStreetMap. Lines used by several kinds of
+/// vehicles, or by ones that run on neither, stay as they are. Returns the kinds of the lines
+/// that were moved.
+fn follow_osm(
+    networks: &HashMap<Kind, Network>,
+    lines: &mut [Line],
+    uses: &BTreeMap<usize, Use>,
+    plane: Plane,
+    config: &Config,
+    report: &mut Report,
+) -> HashMap<usize, Kind> {
+    let wanted: Vec<(usize, Kind, &Use)> = uses
+        .iter()
+        .filter_map(|(index, line)| Some((*index, only_kind(line)?, line)))
+        .collect();
     let followed: Vec<_> = wanted
         .par_iter()
         .map(|(index, kind, line)| {
@@ -990,7 +1056,59 @@ fn follow_osm(
         counts.kilometres = (all / 1000.0).round() as u64;
         counts.kilometres_kept = (kept / 1000.0).round() as u64;
     }
-    Ok(Moved { networks, kinds })
+    kinds
+}
+
+/// Find ways for buses along the roads of OpenStreetMap, in the order of `buses`.
+fn connect_stops(
+    roads: &Network,
+    buses: &Buses,
+    stops: &Stops,
+    plane: Plane,
+    tolerance: f64,
+    report: &mut Report,
+) -> Vec<Option<Way>> {
+    let ways: Vec<Option<Way>> = buses
+        .par_iter()
+        .map(|((name, stops_of), _)| {
+            let course = roads.connect(stops_of, name)?;
+            let along = course.along.iter().map(|m| Some(m.round() as i64));
+            let line = Line::new(&course.points, plane, tolerance)?;
+            Some((line, stops_of.iter().copied().zip(along).collect()))
+        })
+        .collect();
+    let metres = |(line, _): &Way| line.along[line.along.len() - 1] as f64 / 100.0;
+    let without = buses.iter().zip(&ways).filter(|(_, way)| way.is_none());
+    let without: Vec<_> = without.map(|(bus, _)| bus).collect();
+    let left = without.iter().map(|(_, trips)| trips.len()).sum();
+    if left > 0 {
+        report.warnings.push(format!(
+            "buses without a way along the roads of OpenStreetMap, which have no shape: {left}"
+        ));
+    }
+    let served: BTreeSet<usize> = buses.keys().flat_map(|(_, stops)| stops).copied().collect();
+    let far = stops.index.iter();
+    let far = far.filter(|(_, index)| served.contains(index) && roads.is_far(**index));
+    let mut far: Vec<String> = far.map(|(id, _)| id.clone()).collect();
+    far.sort_unstable();
+    report.bus = Some(BusCounts {
+        trips: buses.values().map(Vec::len).sum(),
+        trips_without_way: left,
+        stop_patterns: buses.len(),
+        stop_patterns_without_way: without.len(),
+        kilometres: (ways.iter().flatten().map(metres).sum::<f64>() / 1000.0).round() as u64,
+        stops_without_road: far,
+    });
+    ways
+}
+
+/// The IDs of all stops, by their number.
+fn ids_of(stops: &Stops) -> Vec<&str> {
+    let mut ids = vec![""; stops.list.len()];
+    for (id, index) in &stops.index {
+        ids[*index] = id;
+    }
+    ids
 }
 
 /// Find ways for trains along the tracks of an OpenStreetMap extract, in the order of
@@ -1015,8 +1133,10 @@ fn find_ways(
         .collect();
     let network = rail::load(path, plane, &places)?;
     // If buses or trams were found in the file, it is the right one, and only has no railways.
+    let buses = report.bus.as_ref();
+    let has_roads = buses.is_some_and(|bus| bus.trips_without_way < bus.trips);
     ensure!(
-        !report.osm.is_empty() || served.iter().any(|stop| !network.is_far(*stop)),
+        !report.osm.is_empty() || has_roads || served.iter().any(|stop| !network.is_far(*stop)),
         "{} has no railway tracks near the stops of trains",
         path.display()
     );
@@ -1028,14 +1148,14 @@ fn find_ways(
                 .filter_map(|stop| stops.list[*stop].position);
             let positions: Vec<LatLon> = positions.collect();
             let guide = line.and_then(|line| Guide::new(&lines[line].points, &positions, plane));
-            let course = network.follow(stops_of, guide.as_ref())?;
+            let (course, away) = network.follow(stops_of, guide.as_ref())?;
             let along = course
                 .along
                 .iter()
                 .map(|metres| Some(metres.round() as i64));
             let line = Line::new(&course.points, plane, tolerance)?;
             let served = stops_of.iter().copied().zip(along).collect();
-            Some(((line, served), course.away_m))
+            Some(((line, served), away))
         })
         .collect();
     let metres = |(line, _): &Way| line.along[line.along.len() - 1] as f64 / 100.0;
@@ -1065,15 +1185,11 @@ fn find_ways(
 fn use_ways(
     trains: &Trains,
     ways: Vec<Option<Way>>,
-    stops: &Stops,
+    ids: &[&str],
     names: &mut Vec<String>,
     lines: &mut Vec<Line>,
     patterns: &mut [Option<Pattern>],
 ) -> Vec<(usize, String)> {
-    let mut ids = vec![""; stops.list.len()];
-    for (id, index) in &stops.index {
-        ids[*index] = id;
-    }
     for (trips, _) in trains.values().zip(&ways).filter(|(_, way)| way.is_some()) {
         for trip in trips {
             patterns[*trip] = None;

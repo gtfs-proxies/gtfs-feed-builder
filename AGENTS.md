@@ -21,9 +21,10 @@ the merge rules there are the specification.
 - `merge`: trips, stops, references and all output tables.
 - `shapes`: simplifying, sharing, and placing stops along a line.
 - `osm`: reads roads, tracks, stops and routes from OpenStreetMap and moves shapes onto the
-  roads and tracks (`--osm`).
+  roads and tracks (`--osm`). `osm/connect` finds the way of buses without a shape.
 - `rail`: finds the way of trains along railway tracks from stop to stop, also for trips
   without a shape (`--osm`).
+- `course`: the search for the cheapest way from stop to stop, for buses and trains.
 - `check`: the empty-day gate and block overlaps.
 - `text`, `write`, `report`, `config`: what their names say.
 

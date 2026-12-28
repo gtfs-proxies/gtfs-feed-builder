@@ -9,6 +9,8 @@
 //! roads that buses are known to use: those on a route of the same line first, then those on
 //! any route and those that are open to buses only.
 //!
+//! Buses without a shape are different: `connect` finds their way from stop to stop.
+//!
 //! Costs are squared metres (how badly a piece fits) times metres (for how long).
 
 use std::cmp::Ordering;
@@ -21,6 +23,8 @@ use osmpbf::{Element, ElementReader, RelMemberType};
 use rayon::prelude::*;
 
 use crate::shapes::{LatLon, Line, Plane, Xy, distance, nearest};
+
+mod connect;
 
 /// Pieces, and the steps along a shape, are at most this long.
 const STEP_M: f64 = 10.0;
@@ -76,6 +80,10 @@ const SAME_STOP_M: f64 = 100.0;
 const PLATFORM_ROAD_M: f64 = 60.0;
 /// Ways are read if they are in a cell that a shape crosses, or next to one.
 const CELL_M: f64 = 250.0;
+/// Where there is no shape, they are read if they are this close to the straight line between
+/// two stops, plus this share of its length.
+const BETWEEN_M: f64 = 1000.0;
+const BETWEEN: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -118,6 +126,10 @@ struct Way {
     /// Open to buses, but not to other traffic.
     buses_only: bool,
     roundabout: bool,
+    /// Closed now, but the timetable can still have buses there.
+    under_construction: bool,
+    /// How many times as long a bus takes for a metre as on a main road.
+    pace: f64,
     forward: bool,
     backward: bool,
 }
@@ -132,6 +144,8 @@ impl Way {
             minor: false,
             buses_only: false,
             roundabout: false,
+            under_construction: false,
+            pace: 1.0,
             forward: one_way != "-1",
             backward: !matches!(one_way, "yes" | "true" | "1"),
         }
@@ -175,9 +189,15 @@ fn read_road(tags: &HashMap<&str, &str>) -> Option<Way> {
             .iter()
             .any(|key| matches!(tag(key), "yes" | "designated" | "official"));
     let access = first(tags, &["motor_vehicle", "vehicle", "access"]).unwrap_or_default();
-    let closed = matches!(access, "no" | "private");
-    let mut buses_only = busway || (for_buses && closed);
-    let minor = match tag("highway") {
+    let under_construction = tag("highway") == "construction";
+    let class = tag(if under_construction {
+        "construction"
+    } else {
+        "highway"
+    });
+    let closed = under_construction || matches!(access, "no" | "private");
+    let mut buses_only = busway || (for_buses && closed && !under_construction);
+    let minor = match class {
         "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary" | "primary_link"
         | "secondary" | "secondary_link" | "tertiary" | "tertiary_link" | "unclassified"
         | "residential" | "living_street" | "road" | "busway" | "bus_guideway" => closed,
@@ -188,6 +208,16 @@ fn read_road(tags: &HashMap<&str, &str>) -> Option<Way> {
         }
         _ => return None,
     };
+    let mut pace = match class {
+        "tertiary" | "tertiary_link" => 1.1,
+        "unclassified" => 1.4,
+        "residential" | "road" | "pedestrian" | "track" | "footway" | "cycleway" | "path" => 1.7,
+        "living_street" | "service" => 2.0,
+        _ => 1.0,
+    };
+    if closed && !buses_only {
+        pace *= 3.0;
+    }
     // Unlike roundabouts, other circular junctions can have traffic in both directions.
     let implied = tag("junction") == "roundabout" || tag("highway") == "motorway";
     let one_way = match tag("oneway") {
@@ -214,6 +244,8 @@ fn read_road(tags: &HashMap<&str, &str>) -> Option<Way> {
         minor: minor && !for_buses,
         buses_only,
         roundabout: matches!(tag("junction"), "roundabout" | "circular"),
+        under_construction,
+        pace,
         ..Way::new(Kind::Road, one_way)
     })
 }
@@ -427,6 +459,8 @@ struct Traits {
     minor: bool,
     buses_only: bool,
     roundabout: bool,
+    /// See `Way::pace`.
+    pace: f64,
     /// Whether any route runs here.
     on_route: bool,
 }
@@ -434,6 +468,8 @@ struct Traits {
 /// Where vehicles pass a stop.
 #[derive(Default)]
 struct Stop {
+    /// Where the feed has it.
+    point: LatLon,
     /// Where passengers wait.
     platform: Xy,
     /// Where vehicles stop on the road or track, if the map says so.
@@ -520,6 +556,7 @@ impl Network {
                     minor: way.minor,
                     buses_only: way.buses_only,
                     roundabout: way.roundabout,
+                    pace: way.pace,
                     on_route: on_route.contains(&number),
                 })
                 .collect(),
@@ -627,6 +664,10 @@ impl Network {
             }
         });
         self.stops = stops;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
     }
 
     /// Whether a stop is known to be served only in about the opposite of a direction.
@@ -1064,6 +1105,7 @@ fn find_stops(
     let mut found: Vec<Stop> = stops
         .iter()
         .map(|stop| Stop {
+            point: stop.point,
             platform: plane.project(stop.point),
             ..Stop::default()
         })
@@ -1331,12 +1373,26 @@ fn read(
         .with_context(context)
 }
 
+/// The cells in which a bus may drive from one stop to the next.
+fn cells_between(a: Xy, b: Xy) -> impl Iterator<Item = Cell> {
+    let reach = BETWEEN_M + BETWEEN * distance(a, b);
+    let low = cell([0, 1].map(|i| a[i].min(b[i]) - reach), CELL_M);
+    let high = cell([0, 1].map(|i| a[i].max(b[i]) + reach), CELL_M);
+    (low.0..=high.0)
+        .flat_map(move |x| (low.1..=high.1).map(move |y| (x, y)))
+        .filter(move |(x, y)| {
+            let middle = [x, y].map(|i| (f64::from(*i) + 0.5) * CELL_M);
+            nearest(middle, a, b, 0.0).0 <= reach
+        })
+}
+
 /// Read the roads and tracks near the given lines from a `.osm.pbf` file, and find the stops
-/// there. `code_tags` are the tags that have their `stop_code`, the most important first.
+/// there. `hops` are pairs of stops that have to be connected without a line. `code_tags` are the tags that have their `stop_code`, the most important first.
 pub fn load(
     path: &Path,
     plane: Plane,
     lines: &[&Line],
+    hops: &BTreeSet<(usize, usize)>,
     stops: &[Place],
     code_tags: &[String],
 ) -> Result<HashMap<Kind, Network>> {
@@ -1345,7 +1401,15 @@ pub fn load(
         .flat_map_iter(|line| steps(line, plane).0)
         .map(|(_, p)| cell(p, CELL_M))
         .collect();
-    let near: HashSet<Cell> = crossed.into_iter().flat_map(around).collect();
+    let between = hops.iter().flat_map(|(from, to)| {
+        let [a, b] = [from, to].map(|stop| plane.project(stops[*stop].point));
+        cells_between(a, b)
+    });
+    let near: HashSet<Cell> = crossed
+        .into_iter()
+        .flat_map(around)
+        .chain(between)
+        .collect();
     let found = read(path, code_tags, |_, point| {
         near.contains(&cell(plane.project(point), CELL_M))
     })?;
@@ -1355,6 +1419,10 @@ pub fn load(
         markers: found.markers,
         ..Map::default()
     };
+    if hops.is_empty() {
+        // A shape can already avoid a closed road, so it does not have to be on the map.
+        map.ways.retain(|way| !way.under_construction);
+    }
     for relation in found.relations {
         match relation {
             Relation::Route(route) => map.routes.push(route),
@@ -1385,7 +1453,7 @@ pub fn load(
         .map(|kind| (kind, Network::new(kind, &map, plane, stops)))
         .collect();
     ensure!(
-        networks.values().any(|network| !network.pieces.is_empty()),
+        lines.is_empty() || networks.values().any(|network| !network.is_empty()),
         "{} has no roads or tram tracks near the shapes",
         path.display()
     );
@@ -1402,7 +1470,7 @@ mod tests {
     const LAT: f64 = 50.0;
 
     /// A point given in metres east and north of a fixed origin.
-    fn at((x, y): (f64, f64)) -> LatLon {
+    pub fn at((x, y): (f64, f64)) -> LatLon {
         let origin = Plane::at(LAT).project(LatLon(LAT, 19.0));
         let step = Plane::at(LAT).project(LatLon(LAT + 1.0, 20.0));
         LatLon(
@@ -1417,12 +1485,12 @@ mod tests {
     }
 
     /// The node at a point.
-    fn node((x, y): (f64, f64)) -> i64 {
+    pub fn node((x, y): (f64, f64)) -> i64 {
         (x * 10.0) as i64 * 1_000_000 + (y * 10.0) as i64
     }
 
     /// `add` can add stops, routes and restrictions. Ways are numbered from 1.
-    fn network_with(
+    pub fn network_with(
         kind: Kind,
         ways: &[Drawn],
         add: impl Fn(&mut Map),
@@ -1472,9 +1540,15 @@ mod tests {
         let shape: Vec<LatLon> = shape.iter().map(|p| at(*p)).collect();
         let shape = Line::new(&shape, plane, 0.01).unwrap();
         let calls: Vec<(usize, i64)> = calls.iter().map(|(s, m)| (*s, m * 100)).collect();
-        let origin = plane.project(at((0.0, 0.0)));
         let followed = network.follow(&shape, &calls, names, plane);
-        let line = crate::shapes::Line::new(&followed.points, plane, 0.5).unwrap();
+        (whole_metres(&followed.points), followed.off_m.round())
+    }
+
+    /// A path in whole metres, without points in the middle of straight stretches.
+    pub fn whole_metres(points: &[LatLon]) -> Vec<(i32, i32)> {
+        let plane = Plane::at(LAT);
+        let origin = plane.project(at((0.0, 0.0)));
+        let line = Line::new(points, plane, 0.5).unwrap();
         let points = line.points.iter().map(|p| {
             let [x, y] = plane.project(*p);
             (
@@ -1482,7 +1556,7 @@ mod tests {
                 (y - origin[1]).round() as i32,
             )
         });
-        (points.collect(), followed.off_m.round())
+        points.collect()
     }
 
     const STREET: &[(&str, &str)] = &[("highway", "residential")];
