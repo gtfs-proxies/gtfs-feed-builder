@@ -57,6 +57,17 @@ const MINOR_M: f64 = 8.0;
 const OTHER_LINE_M: f64 = 7.0;
 /// The same for roads that are on no route at all and not made for buses.
 const NO_ROUTE_M: f64 = 7.0;
+/// A gap in the path is closed along the line's own route if the path is off that route for at
+/// most this long. The gap says nothing about roads further away.
+const AROUND_GAP_M: f64 = 500.0;
+/// The same along the routes of other lines, which say less about where this line runs.
+const AROUND_GAP_OTHERS_M: f64 = 300.0;
+/// The way around a gap may be this much longer, for example around a new junction, but it
+/// has to be at least this share of what it replaces. Otherwise it only turns back earlier.
+const LONGER_M: f64 = 300.0;
+const SHORTER: f64 = 0.5;
+/// A shape runs along a road in the wrong direction if it is this close to it.
+const AGAINST_M: f64 = 10.0;
 /// Every metre of the path costs at least as much as if it was this far away, so that a
 /// detour is not taken only because it is a little closer to the shape.
 const LENGTH_M: f64 = 7.0;
@@ -68,6 +79,8 @@ const CORNER_M: f64 = 5.0;
 const STOP_M: f64 = 500.0;
 /// The same if only the platform is known, and with it only the most likely road.
 const PLATFORM_M: f64 = 125.0;
+/// The path passes the place of a stop on the road if it is this close.
+const ON_ROAD_M: f64 = STEP_M / 2.0;
 /// Beyond this distance, one wrong road is as bad as the other.
 const STOP_REACH_M: f64 = 15.0;
 /// Having a stop on the side without doors is as bad as being this much further away.
@@ -853,8 +866,20 @@ impl Network {
             };
             stops.entry(step).or_default().push(*stop);
         }
-        let layers = self.search(&steps, &stops, self.own_ways(names).as_ref());
-        self.trace(&steps, &layers, &stops)
+        let own = self.own_ways(names);
+        let layers = self.search(&steps, &stops, own.as_ref());
+        let mut path = self.trace(&steps, &layers, &stops);
+        if let Some(own) = &own {
+            let is_short = |part: &[_]| length(part, &steps) <= AROUND_GAP_M;
+            self.close_gaps(&mut path, &steps, &stops, &|way| own[way], is_short);
+        }
+        // Routes of other lines only help where the shape shows no road that is still there.
+        let on_route = |way: usize| self.ways[way].on_route;
+        let may_replace = |part: &[_]| {
+            length(part, &steps) <= AROUND_GAP_OTHERS_M && !self.is_against_traffic(part, &steps)
+        };
+        self.close_gaps(&mut path, &steps, &stops, &on_route, may_replace);
+        self.collect(&steps, path, &stops)
     }
 
     /// For every step along the line, the cheapest way to be on each piece near it. Every
@@ -970,13 +995,13 @@ impl Network {
         layers
     }
 
-    /// Walk back through the layers and collect the points of the path.
+    /// Walk back through the layers to find the path.
     fn trace(
         &self,
         steps: &[(LatLon, Xy)],
         layers: &[Layer],
         stops: &BTreeMap<usize, Vec<usize>>,
-    ) -> Followed {
+    ) -> Driven {
         let last = &layers[layers.len() - 1];
         let line_end = steps[layers.len() - 1].1;
         let last_stops = stops.values().next_back();
@@ -987,8 +1012,7 @@ impl Network {
         let mut at = (0..last.on.len())
             .min_by(|a, b| cost(a).total_cmp(&cost(b)))
             .filter(|best| cost(best) <= last.off.0 + self.end_cost(self.off));
-        // Pairs of a step and the piece that the path is on, or none if it is off.
-        let mut path = Vec::new();
+        let mut path = Driven::new();
         let mut i = layers.len() - 1;
         loop {
             path.push((i, at.map(|s| layers[i].on[s].piece)));
@@ -1007,14 +1031,200 @@ impl Network {
             };
         }
         path.reverse();
+        path
+    }
 
+    /// Where the path leaves the network although a route goes on, use the ways of the route.
+    /// Shapes can show a road that is gone, such as the one that a roundabout has replaced. The
+    /// roads that are there now can be too far from the shape for the search to find them.
+    /// `may_replace` says which parts of the path can be replaced.
+    fn close_gaps(
+        &self,
+        path: &mut Driven,
+        steps: &[(LatLon, Xy)],
+        stops: &BTreeMap<usize, Vec<usize>>,
+        route: &impl Fn(usize) -> bool,
+        may_replace: impl Fn(&[(usize, Option<usize>)]) -> bool,
+    ) {
+        let on_route = |(_, piece): &(usize, Option<usize>)| {
+            piece.is_some_and(|piece| route(self.pieces[piece].way))
+        };
+        let mut from = 0;
+        while let Some(gap) = path[from..].iter().position(|(_, piece)| piece.is_none()) {
+            let gap = from + gap;
+            let Some(after) = path[gap..].iter().position(on_route) else {
+                return;
+            };
+            let after = gap + after;
+            from = after;
+            // A gap at the start of the path has nothing before it.
+            let Some(before) = path[..gap].iter().rposition(on_route) else {
+                continue;
+            };
+            let part = &path[before..=after];
+            if !may_replace(part) {
+                continue;
+            }
+            if let Some(way) = self.along_route(part, steps, stops, route) {
+                from = before + way.len() - 1;
+                path.splice(before..=after, way);
+            }
+        }
+    }
+
+    /// The way along a route from the first to the last piece of a part of the path, if there
+    /// is one that can replace this part.
+    fn along_route(
+        &self,
+        part: &[(usize, Option<usize>)],
+        steps: &[(LatLon, Xy)],
+        stops: &BTreeMap<usize, Vec<usize>>,
+        route: &impl Fn(usize) -> bool,
+    ) -> Option<Driven> {
+        let [(first, Some(start)), .., (last, Some(end))] = *part else {
+            return None;
+        };
+        let replaced = length(part, steps);
+        let way = self.shortest(start, end, route, replaced + LONGER_M)?;
+        // Metres from the start of the way to the end of each piece.
+        let along = way.iter().scan(0.0, |along, piece| {
+            *along += self.pieces[*piece].length;
+            Some(*along)
+        });
+        let along: Vec<f64> = along.collect();
+        let goal = way.len() - 1;
+        if along[goal] < SHORTER * replaced {
+            return None;
+        }
+        // The steps with stops, and the last one, with the index of the piece that is there.
+        let mut fixed = Vec::new();
+        let mut from = 0;
+        for (step, stops) in stops.range(first..last) {
+            let gap = |index: &usize| {
+                let gaps = stops.iter().map(|stop| self.beside(*stop, way[*index]));
+                gaps.fold(0.0, f64::max)
+            };
+            from = (from..=goal).min_by(|a, b| gap(a).total_cmp(&gap(b)))?;
+            if gap(&from) > 1.0 {
+                return None;
+            }
+            fixed.push((*step, from));
+        }
+        fixed.push((last, goal));
+        // Spread the other pieces evenly between them, so that every step has at least one.
+        let mut path = vec![(first, Some(way[0]))];
+        let (mut step, mut index) = (first, 0);
+        for (to_step, to_index) in fixed {
+            let (before, length) = (along[index], along[to_index] - along[index]);
+            let steps = (to_step - step) as f64;
+            for next in index + 1..=to_index {
+                let at = step + ((along[next] - before) / length * steps).ceil() as usize;
+                fill(&mut path, at.min(to_step).saturating_sub(1));
+                path.push((at.min(to_step), Some(way[next])));
+            }
+            fill(&mut path, to_step);
+            (step, index) = (to_step, to_index);
+        }
+        Some(path)
+    }
+
+    /// Whether a part of the path is off the network because the line runs along a road of some
+    /// route in the wrong direction. Then the road is there, and the line is probably right: for
+    /// example, roadworks can put both directions on one side of a street.
+    fn is_against_traffic(&self, part: &[(usize, Option<usize>)], steps: &[(LatLon, Xy)]) -> bool {
+        let off = part.iter().filter(|(_, piece)| piece.is_none());
+        let (mut all, mut against) = (0, 0);
+        for (step, _) in off {
+            let here = steps[*step].1;
+            let (from, to) = (steps[step - 1].1, steps[step + 1].1);
+            let [x, y] = [to[0] - from[0], to[1] - from[1]];
+            let opposite = |piece: &&usize| {
+                let Piece { heading, way, .. } = &self.pieces[**piece];
+                self.ways[*way].on_route
+                    && heading[0] * x + heading[1] * y < -0.9 * x.hypot(y)
+                    && self.nearest(here, **piece).0 <= AGAINST_M
+            };
+            let cells = around(self.cell(here)).filter_map(|cell| self.grid.get(&cell));
+            all += 1;
+            against += usize::from(cells.flatten().any(|piece| opposite(&piece)));
+        }
+        2 * against > all
+    }
+
+    /// How far a stop is from a piece, as a share of what is still at the stop.
+    fn beside(&self, stop: usize, piece: usize) -> f64 {
+        let Stop {
+            platform, on_road, ..
+        } = &self.stops[stop];
+        if on_road.is_empty() {
+            return self.nearest(*platform, piece).0 / STOP_REACH_M;
+        }
+        let gaps = on_road.iter().map(|p| self.nearest(*p, piece).0);
+        gaps.fold(f64::INFINITY, f64::min) / ON_ROAD_M
+    }
+
+    /// The shortest way from one piece to another along a route, with both of them. It does not
+    /// turn back and has no forbidden turns.
+    fn shortest(
+        &self,
+        start: usize,
+        end: usize,
+        route: &impl Fn(usize) -> bool,
+        limit: f64,
+    ) -> Option<Vec<usize>> {
+        let mut found: HashMap<usize, (f64, usize)> = HashMap::from([(start, (0.0, start))]);
+        let mut open = BinaryHeap::from([Open(0.0, start)]);
+        while let Some(Open(walked, piece)) = open.pop() {
+            if piece == end && walked > 0.0 {
+                break;
+            }
+            if walked > found[&piece].0 {
+                continue;
+            }
+            let Piece { to, heading, .. } = &self.pieces[piece];
+            for next in &self.next[*to] {
+                let Piece {
+                    length,
+                    heading: [x, y],
+                    way,
+                    ..
+                } = &self.pieces[*next];
+                let walked = walked + length;
+                if route(*way)
+                    && walked <= limit
+                    && heading[0] * x + heading[1] * y >= SHARP
+                    && !self.forbidden.contains(&(piece, *next))
+                    && found.get(next).is_none_or(|(known, _)| walked < *known)
+                {
+                    found.insert(*next, (walked, piece));
+                    open.push(Open(walked, *next));
+                }
+            }
+        }
+        let mut way = vec![end];
+        while way[way.len() - 1] != start {
+            way.push(found.get(&way[way.len() - 1])?.1);
+        }
+        way.reverse();
+        Some(way)
+    }
+
+    /// Collect the points of the path, and count what it covers.
+    fn collect(
+        &self,
+        steps: &[(LatLon, Xy)],
+        path: Driven,
+        stops: &BTreeMap<usize, Vec<usize>>,
+    ) -> Followed {
+        let line_end = steps[steps.len() - 1].1;
+        let last_stops = stops.values().next_back();
         let mut followed = Followed::default();
         // The last piece of a step is the one that has to fit to the stops there.
         let last_pieces: HashMap<usize, Option<usize>> = path.iter().copied().collect();
         for (step, stops) in stops {
             for stop in stops.iter().filter(|stop| self.is_exact(**stop)) {
                 let near = |p: &Xy| {
-                    last_pieces[step].is_some_and(|piece| self.nearest(*p, piece).0 <= STEP_M / 2.0)
+                    last_pieces[step].is_some_and(|piece| self.nearest(*p, piece).0 <= ON_ROAD_M)
                 };
                 followed.exact_stops += 1;
                 if !self.stops[*stop].on_road.iter().any(near) {
@@ -1063,6 +1273,24 @@ impl Network {
             followed.points.push(self.point(piece, left));
         }
         followed
+    }
+}
+
+/// Pairs of a step along the line and the piece that the path is on, or none if it is off the
+/// network. Every step has at least one.
+type Driven = Vec<(usize, Option<usize>)>;
+
+/// How long the line is from the first to the last step of a part of the path.
+fn length(part: &[(usize, Option<usize>)], steps: &[(LatLon, Xy)]) -> f64 {
+    let steps = &steps[part[0].0..=part[part.len() - 1].0];
+    let pairs = steps.windows(2);
+    pairs.map(|pair| distance(pair[0].1, pair[1].1)).sum()
+}
+
+/// Stay on the last piece of the path up to a step.
+fn fill(path: &mut Driven, step: usize) {
+    while let Some((before, piece)) = path.last().copied().filter(|(at, _)| *at < step) {
+        path.push((before + 1, piece));
     }
 }
 
@@ -2100,6 +2328,125 @@ mod tests {
         assert_eq!(kept("1"), 0.0);
         // The map has no route for this line, and the street is on one of another line.
         assert!(kept("2") > 350.0);
+    }
+
+    /// A road that was straight until a roundabout 60 m to the south replaced a part of it. Only
+    /// a dead end is left of that part, and line 1 has the new way on its route.
+    fn replaced_by_a_roundabout(stops: &[(&'static str, (f64, f64))]) -> Network {
+        let ring = |angles: std::ops::RangeInclusive<i32>| -> Vec<(f64, f64)> {
+            let angles = angles.map(|i| f64::from(i % 24) * std::f64::consts::TAU / 24.0);
+            let point = |angle: f64| (30.0 * angle.cos(), 30.0 * angle.sin() - 60.0);
+            angles
+                .map(point)
+                .map(|(x, y)| (x.round(), y.round()))
+                .collect()
+        };
+        let round = [("highway", "primary"), ("junction", "roundabout")];
+        // West is at 12 of 24 points, and traffic goes around counterclockwise.
+        let ways: [Drawn; 5] = [
+            (STREET, &[(-500.0, 0.0), (-90.0, 0.0), (-30.0, -60.0)]),
+            (STREET, &[(30.0, -60.0), (90.0, 0.0), (500.0, 0.0)]),
+            (&round, &ring(0..=12)),
+            (&round, &ring(12..=24)),
+            (&[("highway", "service")], &[(90.0, 0.0), (-70.0, 0.0)]),
+        ];
+        let routes = |map: &mut Map| {
+            let ways = [1, 2, 3, 4].map(|id| (Object::Way(id), ""));
+            map.routes.push(route("1", &ways));
+            map.routes.push(route("2", &ways[..1]));
+        };
+        network_with(Kind::Road, &ways, routes, stops)
+    }
+
+    #[test]
+    fn a_gap_is_closed_along_the_route_of_the_line() {
+        let streets = replaced_by_a_roundabout(&[]);
+        let old_road = [(-400.0, 1.0), (400.0, 1.0)];
+        let back = [old_road[1], old_road[0]];
+        let (east, off) = follow_trip(&streets, &old_road, &[], &["1"]);
+        assert_eq!((east[0], east[east.len() - 1]), ((-400, 0), (400, 0)));
+        assert_eq!((lowest(&east), off), (Some(-90), 0.0), "{east:?}");
+        // The other half of the roundabout is closer to the old road.
+        let (west, off) = follow_trip(&streets, &back, &[], &["1"]);
+        assert_eq!((west[0], west[west.len() - 1]), ((400, 0), (-400, 0)));
+        assert_eq!((lowest(&west), off), (Some(-60), 0.0), "{west:?}");
+        // The route of line 2 ends before the roundabout, and line 3 has none. But line 1 shows
+        // where buses go.
+        for name in ["2", "3"] {
+            assert_eq!(
+                follow_trip(&streets, &old_road, &[], &[name]),
+                (east.clone(), 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn a_shape_against_the_traffic_only_moves_to_the_lines_own_route() {
+        // During roadworks, both directions use the northern side of the street.
+        let ways: [Drawn; 4] = [
+            (STREET, &[(0.0, 0.0), (100.0, 0.0)]),
+            (
+                ONE_WAY,
+                &[(100.0, 0.0), (120.0, -30.0), (280.0, -30.0), (300.0, 0.0)],
+            ),
+            (ONE_WAY, &[(300.0, 0.0), (100.0, 0.0)]),
+            (STREET, &[(300.0, 0.0), (400.0, 0.0)]),
+        ];
+        let routes = |map: &mut Map| {
+            let ways = [1, 2, 3, 4].map(|id| (Object::Way(id), ""));
+            map.routes.push(route("1", &ways));
+        };
+        let streets = network_with(Kind::Road, &ways, routes, &[]);
+        let shape = [(0.0, 1.0), (400.0, 1.0)];
+        let (path, off) = follow_trip(&streets, &shape, &[], &["2"]);
+        assert!(off > 100.0 && lowest(&path) > Some(-20), "{off} {path:?}");
+        let (path, off) = follow_trip(&streets, &shape, &[], &["1"]);
+        assert_eq!((lowest(&path), off), (Some(-30), 0.0), "{path:?}");
+    }
+
+    #[test]
+    fn a_gap_with_a_stop_that_the_route_does_not_pass_stays() {
+        let streets = replaced_by_a_roundabout(&[("old", (0.0, -5.0)), ("new", (-90.0, -5.0))]);
+        let old_road = [(-400.0, 1.0), (400.0, 1.0)];
+        let kept = |calls| follow_trip(&streets, &old_road, calls, &["1"]).1;
+        assert!(kept(&[(0, 400)]) > 0.0);
+        assert_eq!(kept(&[(1, 310)]), 0.0);
+    }
+
+    #[test]
+    fn a_stop_on_the_way_around_a_gap_counts_as_passed() {
+        // The stop is on the roundabout, close to where the way joins it.
+        let place = (-26.0, -75.0);
+        let mut streets = replaced_by_a_roundabout(&[("1", (-29.0, -78.0))]);
+        let plane = Plane::at(LAT);
+        streets.stops[0].on_road = vec![plane.project(at(place))];
+        let shape = Line::new(&[at((-400.0, 1.0)), at((400.0, 1.0))], plane, 0.01).unwrap();
+        for metres in [330, 400, 470] {
+            let followed = streets.follow(&shape, &[(0, metres * 100)], &["1"], plane);
+            let stops = (followed.exact_stops, followed.missed_stops);
+            assert_eq!((stops, followed.off_m), ((1, 0), 0.0), "{metres}");
+        }
+    }
+
+    #[test]
+    fn a_long_gap_is_not_closed_along_the_route() {
+        // The route takes another road for 700 m, and the map does not have the one of the shape.
+        let ways: [Drawn; 1] = [(
+            STREET,
+            &[
+                (0.0, 0.0),
+                (300.0, 0.0),
+                (300.0, 100.0),
+                (1000.0, 100.0),
+                (1000.0, 0.0),
+                (1300.0, 0.0),
+            ],
+        )];
+        let routes = |map: &mut Map| map.routes.push(route("1", &[(Object::Way(1), "")]));
+        let streets = network_with(Kind::Road, &ways, routes, &[]);
+        let (path, off) = follow_trip(&streets, &[(0.0, 0.0), (1300.0, 0.0)], &[], &["1"]);
+        let highest = path.iter().map(|(_, y)| *y).max();
+        assert!(off > AROUND_GAP_M && highest < Some(50), "{off} {path:?}");
     }
 
     #[test]

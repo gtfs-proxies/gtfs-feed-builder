@@ -95,11 +95,19 @@ gtfs-feed-builder --osm slaskie-latest.osm.pbf --config feed.toml --output feed.
   - **Routes.** Roads on a route relation of the same line are preferred, then roads on any
     route and those that only buses may use. A shape that clearly runs elsewhere still wins,
     because routes can be out of date.
+  - **Gaps.** Where the path would leave the road although a route relation of the same line goes
+    on, the path takes the way of the relation. Then the shape often shows a road that is gone,
+    for example because a roundabout has replaced it. This is only done if the path is off the
+    relation for at most 500 m, if the way is not much longer or shorter, and if it passes all
+    stops there. If the relations of the line do not close a gap, roads on any route are tried,
+    for at most 300 m. But a shape along such a road against its one-way direction is kept,
+    because roadworks can put both directions on one side of a street.
   - **Turns.** Turning on the spot, detours through side streets and turns that are forbidden
     for buses are avoided.
-- Where no road is within about 20 m, or no track within about 45 m, the source's line is
-  kept. The report counts these kilometres as `kilometres_kept`, and as `stops_missed` how
-  many of the known stop positions a shape does not pass.
+- Where no road is within about 20 m, or no track within about 45 m, and no route relation
+  closes the gap, the source's line is kept. The report counts these kilometres as
+  `kilometres_kept`, and as `stops_missed` how many of the known stop positions a shape does
+  not pass.
 - Trains, and buses without a shape, are described below. Other kinds of vehicles, and shapes
   that buses or trams share with another kind, are left alone. Trips, times and stops never
   change; the distances of stops along the shape are computed again.
