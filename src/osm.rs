@@ -472,6 +472,7 @@ struct Traits {
     minor: bool,
     buses_only: bool,
     roundabout: bool,
+    one_way: bool,
     /// See `Way::pace`.
     pace: f64,
     /// Whether any route runs here.
@@ -569,6 +570,7 @@ impl Network {
                     minor: way.minor,
                     buses_only: way.buses_only,
                     roundabout: way.roundabout,
+                    one_way: way.forward != way.backward,
                     pace: way.pace,
                     on_route: on_route.contains(&number),
                 })
@@ -1128,9 +1130,9 @@ impl Network {
         Some(path)
     }
 
-    /// Whether a part of the path is off the network because the line runs along a road of some
-    /// route in the wrong direction. Then the road is there, and the line is probably right: for
-    /// example, roadworks can put both directions on one side of a street.
+    /// Whether a part of the path is off the network because the line runs along a one-way road of
+    /// some route in the wrong direction. Then the road is there, and the line is probably right:
+    /// for example, roadworks can put both directions on one side of a street.
     fn is_against_traffic(&self, part: &[(usize, Option<usize>)], steps: &[(LatLon, Xy)]) -> bool {
         let off = part.iter().filter(|(_, piece)| piece.is_none());
         let (mut all, mut against) = (0, 0);
@@ -1140,7 +1142,9 @@ impl Network {
             let [x, y] = [to[0] - from[0], to[1] - from[1]];
             let opposite = |piece: &&usize| {
                 let Piece { heading, way, .. } = &self.pieces[**piece];
-                self.ways[*way].on_route
+                let way = &self.ways[*way];
+                way.on_route
+                    && way.one_way
                     && heading[0] * x + heading[1] * y < -0.9 * x.hypot(y)
                     && self.nearest(here, **piece).0 <= AGAINST_M
             };
@@ -2402,6 +2406,30 @@ mod tests {
         assert!(off > 100.0 && lowest(&path) > Some(-20), "{off} {path:?}");
         let (path, off) = follow_trip(&streets, &shape, &[], &["1"]);
         assert_eq!((lowest(&path), off), (Some(-30), 0.0), "{path:?}");
+    }
+
+    #[test]
+    fn a_street_open_in_both_directions_is_not_against_the_traffic() {
+        // Something is left of the old road in the middle of the gap, but nothing leads there.
+        let ways: [Drawn; 4] = [
+            (STREET, &[(0.0, 0.0), (200.0, 0.0)]),
+            (
+                STREET,
+                &[(200.0, 0.0), (220.0, -50.0), (380.0, -50.0), (400.0, 0.0)],
+            ),
+            (STREET, &[(400.0, 0.0), (600.0, 0.0)]),
+            (STREET, &[(244.0, 0.0), (356.0, 0.0)]),
+        ];
+        let shape = [(0.0, 1.0), (600.0, 1.0)];
+        for on_route in [3, 4] {
+            let routes = |map: &mut Map| {
+                let ways: Vec<_> = (1..=on_route).map(|id| (Object::Way(id), "")).collect();
+                map.routes.push(route("1", &ways));
+            };
+            let streets = network_with(Kind::Road, &ways[..on_route as usize], routes, &[]);
+            let (path, off) = follow_trip(&streets, &shape, &[], &["2"]);
+            assert_eq!((lowest(&path), off), (Some(-50), 0.0), "{path:?}");
+        }
     }
 
     #[test]
